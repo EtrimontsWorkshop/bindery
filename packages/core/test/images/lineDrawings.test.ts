@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { findLineDrawings, findRuleFrame } from '../../src/images/vectorFigures.js';
 import { withLineDrawings, type ExtractionUnit } from '../../src/images/buildImageExtraction.js';
+import { groundOfMap, isPageMap, LINE_DRAWING_REASON } from '../../src/images/extractionJoins.js';
+import { isDrawingOverGround } from '../../src/images/extractUnit.js';
 import type { ImageEntry } from '../../src/inventory/imageRegistry.js';
 import type { VectorShape } from '../../src/inventory/vectorRegistry.js';
 import type { Rect } from '../../src/geometry.js';
@@ -131,5 +133,86 @@ describe('findRuleFrame', () => {
     expect(findRuleFrame([rule(39, 45, 573, 45), rule(39, 349, 573, 349)], CARD_PAGE)).toBeNull();
     expect(findRuleFrame([rule(39, 45, 573, 45), rule(40, -9, 40, 405), rule(573, -9, 573, 405)], CARD_PAGE)).toBeNull();
     expect(findRuleFrame([rule(39, 45, 200, 45), rule(39, 349, 200, 349), rule(39, 0, 39, 397), rule(200, 0, 200, 397)], CARD_PAGE)).toBeNull();
+  });
+});
+
+describe('groundOfMap', () => {
+  // Fourteen drawings over a city's plan: quarters and parks, each found on a raster of its own.
+  const quarters = Array.from({ length: 14 }, (_, i) => box(40 + (i % 7) * 75, 100 + Math.floor(i / 7) * 300, 110 + (i % 7) * 75, 220 + Math.floor(i / 7) * 300));
+  const paper = PAGE;
+  const frame = box(10, 40, 602, 760);
+  const upperPart = box(0, 380, 612, 760);
+
+  it('takes the largest layer short of the paper that the drawings lie on for the map', () => {
+    expect(groundOfMap(quarters, [paper, upperPart, frame], PAGE)).toEqual(frame);
+  });
+
+  it('measures a drawing running off the page by what of it lies on the page', () => {
+    const offEdge = [...quarters.slice(1), box(-30, 100, 60, 220)];
+    expect(groundOfMap(offEdge, [paper, box(0, 40, 612, 760)], PAGE)).toEqual(box(0, 40, 612, 760));
+  });
+
+  it('takes the whole page for a map printed to its edges, its ground running off the page on three sides', () => {
+    expect(groundOfMap(quarters, [box(-150, 90, 760, 1000)], PAGE)).toEqual(PAGE);
+  });
+
+  it('finds none in a few drawings', () => {
+    expect(groundOfMap(quarters.slice(0, 5), [paper, frame], PAGE)).toBeNull();
+  });
+
+  it('finds none when the drawings lie on no one layer but the paper of the page', () => {
+    expect(groundOfMap(quarters, [paper, box(0, 380, 612, 791), box(0, 0, 612, 300)], PAGE)).toBeNull();
+  });
+});
+
+describe('isDrawingOverGround', () => {
+  it('takes a blueprint with a few words of the page in a corner for a drawing over its ground', () => {
+    expect(isDrawingOverGround(LINE_DRAWING_REASON, 0.1, 0.05, false)).toBe(true);
+    expect(isDrawingOverGround(LINE_DRAWING_REASON, 0.14, 0, false)).toBe(true);
+  });
+
+  it('leaves a frame of the layout drawn over a panel with more of the page text on it, or with text on its middle, as before', () => {
+    expect(isDrawingOverGround(LINE_DRAWING_REASON, 0.25, 0.1, false)).toBe(false);
+    expect(isDrawingOverGround(LINE_DRAWING_REASON, 0.15, 0.5, false)).toBe(false);
+  });
+
+  it('leaves a piece of a picture in layers, another picture of the page lying on it, as before', () => {
+    expect(isDrawingOverGround(LINE_DRAWING_REASON, 0.1, 0, true)).toBe(false);
+  });
+
+  it('applies only to drawings of lines over a picture', () => {
+    expect(isDrawingOverGround('Z1-large-relative-area', 0.1, 0, false)).toBe(false);
+  });
+});
+
+describe('isPageMap', () => {
+  const page: Rect = { minX: 0, minY: 0, maxX: 600, maxY: 840 };
+  const street = (x: number, y: number): Rect => ({ minX: x, minY: y, maxX: x + 20, maxY: y + 2 });
+  it('takes a plan whose streets run over the whole page for the map of the page', () => {
+    // 15 columns from the left edge to the right, 20 rows from the top to the bottom.
+    const lines = Array.from({ length: 300 }, (_, i) => street((i % 15) * 41.4, Math.floor(i / 15) * 44));
+    expect(isPageMap({ bbox: { minX: -10, minY: -10, maxX: 610, maxY: 850 }, lines }, page)).toBe(true);
+  });
+  it('leaves a map in a frame whose grid, with the rules and tabs of the page, spans the page but reaches its top not at all', () => {
+    const grid = Array.from({ length: 300 }, (_, i) => street(20 + (i % 15) * 38, 70 + Math.floor(i / 15) * 36));
+    const tab = Array.from({ length: 8 }, (_, i) => ({ minX: 0, minY: 100 + i * 60, maxX: 30, maxY: 140 + i * 60 }));
+    const rules = Array.from({ length: 8 }, (_, i) => ({ minX: i * 75, minY: 830, maxX: i * 75 + 75, maxY: 840 }));
+    const lines = [...grid, ...tab, ...rules];
+    expect(isPageMap({ bbox: { minX: 0, minY: 70, maxX: 600, maxY: 840 }, lines }, page)).toBe(false);
+  });
+  it('leaves an ornament of lines framing the page, and a drawing of too few lines', () => {
+    const frame = Array.from({ length: 300 }, (_, i) => (i % 2 === 0 ? street((i * 2) % 580, i % 4 === 0 ? 2 : 830) : { minX: i % 4 === 1 ? 2 : 590, minY: (i * 3) % 820, maxX: (i % 4 === 1 ? 2 : 590) + 2, maxY: ((i * 3) % 820) + 20 }));
+    expect(isPageMap({ bbox: page, lines: frame }, page)).toBe(false);
+    const few = Array.from({ length: 150 }, (_, i) => street((i % 15) * 40, Math.floor(i / 15) * 84));
+    expect(isPageMap({ bbox: page, lines: few }, page)).toBe(false);
+  });
+  it('takes a map printed within a margin all round the page, and leaves a half of a spread map that runs off both its sides', () => {
+    // A landscape sheet, the map's lines from 36 points in from each edge to 36 points in from the other.
+    const sheet: Rect = { minX: 0, minY: 0, maxX: 1190, maxY: 842 };
+    const framed = Array.from({ length: 300 }, (_, i) => street(36 + (i % 15) * 77, 36 + Math.floor(i / 15) * 40));
+    expect(isPageMap({ bbox: { minX: 36, minY: 28, maxX: 1190, maxY: 842 }, lines: framed }, sheet)).toBe(true);
+    // A half of a map across a spread: its lines run off the gutter and the outer edge, its top and foot within the margin.
+    const half = Array.from({ length: 300 }, (_, i) => street((i % 15) * 41.4, 40 + Math.floor(i / 15) * 38));
+    expect(isPageMap({ bbox: { minX: 0, minY: 40, maxX: 600, maxY: 800 }, lines: half }, page)).toBe(false);
   });
 });

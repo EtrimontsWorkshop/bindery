@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { askewRectangleOf, askewRectangleOfPainting, askewRectangleOfPolygon } from '../../src/images/askewCard.js';
+import { askewRectangleOf, askewRectangleOfPainting, askewRectangleOfPolygon, clearBeyondCard } from '../../src/images/askewCard.js';
+import { isCutOutRaster, rasterMatrixOfPainting } from '../../src/images/extractUnit.js';
 
 const turned = (w: number, h: number, deg: number, x: number, y: number, flipX = false): [number, number, number, number, number, number] => {
   const r = (deg * Math.PI) / 180;
@@ -72,5 +73,44 @@ describe('askewRectangleOfPainting', () => {
     // A shape far from a rectangle (a star) tells nothing: the raster's turn is taken.
     const star = [0, 50, 40, 40, 50, 0, 60, 40, 100, 50, 60, 60, 50, 100, 40, 60];
     expect((askewRectangleOfPainting({ clip: { paths: [[star]], ctm: turned(256, 140, -6, 308, 639) } })!.rotationRad * 180) / Math.PI).toBeCloseTo(-6, 4);
+  });
+});
+
+describe('clearBeyondCard', () => {
+  it('makes the render of a torn card transparent where its own raster is, and keeps it where the card shows', () => {
+    // A scrap 100x60 px whose lower third is torn away (transparent in its raster), turned 6° and laid at (200, 300) on the page, 100x60 pt.
+    const raster = { width: 100, height: 60, rgba: new Uint8ClampedArray(100 * 60 * 4) };
+    for (let row = 0; row < 60; row++) for (let col = 0; col < 100; col++) raster.rgba.set([250, 250, 250, row < 40 ? 255 : 0], (row * 100 + col) * 4);
+    const ctm = turned(100, 60, 6, 200, 300);
+    const rect = askewRectangleOf(ctm)!;
+    const render = { width: 200, height: 120, rgba: new Uint8ClampedArray(200 * 120 * 4).fill(255) };
+    const { image, cleared } = clearBeyondCard(render, rect, raster, ctm);
+    expect(cleared).toBeGreaterThan(0.3);
+    expect(cleared).toBeLessThan(0.37);
+    const alphaAt = (x: number, y: number): number => image.rgba[(y * 200 + x) * 4 + 3]!;
+    expect(alphaAt(100, 20)).toBe(255);
+    expect(alphaAt(100, 110)).toBe(0);
+  });
+});
+
+describe('rasterMatrixOfPainting', () => {
+  const bbox = { minX: 279, minY: 412, maxX: 586, maxY: 818 };
+  it('takes the matrix a clip records for a clipped raster laid askew, not its upright box', () => {
+    const ctm = turned(294, 396, -2, 279, 422);
+    const clip = { paths: [[[294, 421, 557, 412, 571, 808, 307, 817]]], ctm, coverage: 0.92 };
+    expect(rasterMatrixOfPainting({ bbox, clip })).toEqual(ctm);
+  });
+  it("takes the raster's own matrix first, and its upright box without either", () => {
+    const own = turned(300, 400, 3, 280, 410);
+    expect(rasterMatrixOfPainting({ bbox, ctm: own, clip: { paths: [], ctm: turned(1, 1, 0, 0, 0), coverage: 1 } })).toEqual(own);
+    expect(rasterMatrixOfPainting({ bbox })).toEqual([307, 0, 0, 406, 279, 412]);
+  });
+});
+
+describe('isCutOutRaster', () => {
+  it('takes a raster mostly see-through for a thing cut out, an opaque one or one not known for a card', () => {
+    expect(isCutOutRaster(0.35)).toBe(true);
+    expect(isCutOutRaster(0.95)).toBe(false);
+    expect(isCutOutRaster(null)).toBe(false);
   });
 });

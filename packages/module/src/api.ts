@@ -70,7 +70,7 @@ export async function extractImagesForReview(data: ArrayBuffer, opts: { signal?:
     .filter((img) => img.classification === 'content')
     .map((img) => ({
       objId: img.entry.objId,
-      page: img.entry.occurrences[0]?.page ?? 0,
+      page: (img.placement ?? img.entry.occurrences[0])?.page ?? 0,
       classification: img.classification,
       targetKind: img.targetKind,
       width: img.width,

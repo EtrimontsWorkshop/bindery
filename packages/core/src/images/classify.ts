@@ -75,6 +75,8 @@ const PAGE_BACKGROUND_MIN_PAGE_SHARE = 0.9;
  */
 const FULL_PAGE_DOCUMENT_MIN_WORD_COVERAGE = 0.15;
 /** The reason of a picture that the page's text wraps around without lying on it (see the Z9 rule). */
+/** A picture the book repeats on many pages, without bleed off the page: a map shown again, or a plaque of the layout. */
+export const REPEATED_NO_BLEED_REASON = 'Z11-repeated-no-bleed-evidence';
 export const TEXT_WRAPS_AROUND_REASON = 'Z9-text-wraps-around-picture';
 /**
  * Share of the middle of a picture that the page's WORDS may cover for the text over its box to be text that wraps
@@ -133,6 +135,7 @@ const CONFIDENCE_BY_REASON: Readonly<Record<string, number>> = {
   'Z19-translucent-copy-of-picture': 0.8,
   'Z20-small-translucent-masked-raster': 0.8,
   'Z34-translucent-ground-under-picture': 0.8,
+  'Z35-tape-over-picture-corner': 0.8,
   'Z22-page-background-under-content': 0.8,
   'Z23-masked-strip': 0.8,
   'Z24-small-bleeding-strip': 0.7,
@@ -620,6 +623,8 @@ function isSmallMaskedStrip(entry: ImageEntry, maskedObjIds: ReadonlySet<string>
  * sheets at the edge of a page are 160-396 px wide at aspect 3.7-5.4 and 4%-9% of the page; the pictures worth
  * importing of the three other books are never that narrow when they are masked, translucent or cut by the page edge.
  */
+/** The reason of a masked strip taken for tape or a scrap of paper (see `isMaskedStrip`); it may still be a strip of a picture stored in strips. */
+export const MASKED_STRIP_REASON = 'Z23-masked-strip';
 const MASKED_STRIP_MIN_ASPECT = 5;
 const MASKED_STRIP_MAX_AREA = 0.15;
 const TRANSLUCENT_STRIP_MAX_OPACITY = 0.5;
@@ -728,7 +733,7 @@ export function classifyImages(
       if (hasExtremeAspectRatioOccurrence(entry)) {
         return { entry, classification: 'decoration', reason: 'Z14-repeated-extreme-aspect-ratio', confidence: confidenceForReason('Z14-repeated-extreme-aspect-ratio') };
       }
-      return { entry, classification: 'undecided', reason: 'Z11-repeated-no-bleed-evidence', confidence: confidenceForReason('Z11-repeated-no-bleed-evidence') };
+      return { entry, classification: 'undecided', reason: REPEATED_NO_BLEED_REASON, confidence: confidenceForReason(REPEATED_NO_BLEED_REASON) };
     }
 
     // 6. Full-bleed position — checked early (a hard geometric signal,
@@ -885,7 +890,7 @@ export function classifyImages(
       return { entry, classification: 'decoration', reason: 'Z25-translucent-masked-strip', confidence: confidenceForReason('Z25-translucent-masked-strip') };
     }
     if (isMaskedStrip(entry, maskedObjIds)) {
-      return { entry, classification: 'decoration', reason: 'Z23-masked-strip', confidence: confidenceForReason('Z23-masked-strip') };
+      return { entry, classification: 'decoration', reason: MASKED_STRIP_REASON, confidence: confidenceForReason(MASKED_STRIP_REASON) };
     }
     if (isSmallMaskedStrip(entry, maskedObjIds)) {
       return { entry, classification: 'decoration', reason: 'Z15-small-masked-raster', confidence: confidenceForReason('Z15-small-masked-raster') };
@@ -953,6 +958,55 @@ const COVERED_PICTURE_MIN_COVER = 0.75;
  * The picture over it lies within its box for this share at least and covers this share of it; at most this share of the page (a watermark
  * crest under a page of text is larger).
  */
+/**
+ * A strip of tape laid askew over the edge of a photo laid askew (holding it to the page): a raster turned a little on the page, or a little
+ * past a half turn (not by a quarter turn: a sheet stood on its side is no tape), at least this many
+ * times as long as it is wide, at most this share of the page and of the picture under it, lying on that picture for this share of its box
+ * at least and at most (part on the photo, part off it). Hidden: the photo is taken by itself, straightened, without it.
+ */
+export const TAPE_OVER_CORNER_REASON = 'Z35-tape-over-picture-corner';
+const TAPE_MIN_ASPECT = 2.5;
+const TAPE_MAX_PAGE_SHARE = 0.05;
+const TAPE_MAX_SHARE_OF_PICTURE = 0.25;
+const TAPE_MIN_ON = 0.2;
+const TAPE_MAX_ON = 0.85;
+
+/**
+ * The share of a strip of tape that lies on the picture under it, both turned on the page: points over the strip itself (its raster's unit
+ * square, mapped by its matrix) that fall within the picture's own quadrilateral, not its box (a turned picture's box takes in its corners'
+ * surroundings). `undefined` when either matrix is unknown.
+ */
+function tapeOnPicture(tape: ImageOccurrence, under: ImageOccurrence): number | undefined {
+  const tm = tape.ctm ?? tape.clip?.ctm;
+  const um = under.ctm ?? under.clip?.ctm;
+  if (tm === undefined || um === undefined) return undefined;
+  const map = (m: readonly number[], u: number, v: number): [number, number] => [m[0]! * u + m[2]! * v + m[4]!, m[1]! * u + m[3]! * v + m[5]!];
+  const quad = [map(um, 0, 0), map(um, 1, 0), map(um, 1, 1), map(um, 0, 1)];
+  const inside = ([x, y]: [number, number]): boolean => {
+    let sign = 0;
+    for (let i = 0; i < 4; i++) {
+      const [ax, ay] = quad[i]!;
+      const [bx, by] = quad[(i + 1) % 4]!;
+      const cross = (bx - ax) * (y - ay) - (by - ay) * (x - ax);
+      if (cross === 0) continue;
+      if (sign === 0) sign = Math.sign(cross);
+      else if (Math.sign(cross) !== sign) return false;
+    }
+    return true;
+  };
+  let on = 0;
+  let all = 0;
+  for (let i = 0; i < TAPE_SAMPLES; i++) {
+    for (let j = 0; j < TAPE_SAMPLES; j++) {
+      all++;
+      if (inside(map(tm, (i + 0.5) / TAPE_SAMPLES, (j + 0.5) / TAPE_SAMPLES))) on++;
+    }
+  }
+  return on / all;
+}
+/** The strip is sampled at this many points along each of its sides. */
+const TAPE_SAMPLES = 12;
+
 export const GROUND_UNDER_PICTURE_REASON = 'Z34-translucent-ground-under-picture';
 const GROUND_UNDER_PICTURE_MIN_INSIDE = 0.8;
 const GROUND_UNDER_PICTURE_MIN_COVER = 0.25;
@@ -1214,6 +1268,30 @@ function hideTinyAndCoveredPictures(results: readonly ClassifiedImage[], hideTin
       .map((c) => c.entry),
   );
 
+  // The strips of tape over the corners of pictures (see `TAPE_OVER_CORNER_REASON`).
+  const tapes = new Set(
+    results
+      .filter((c) => {
+        const occ = c.entry.occurrences[0];
+        const w = c.entry.intrinsicWidth;
+        const h = c.entry.intrinsicHeight;
+        if (occ === undefined || c.entry.occurrences.length !== 1 || (c.classification !== 'content' && c.classification !== 'undecided') || occ.blended === true || occ.placement?.rotated !== true || (occ.placement.quarterTurns !== undefined && occ.placement.quarterTurns !== 2) || occ.placement.flipX === true || occ.placement.flipY === true || w === null || h === null || w <= 0 || h <= 0) return false;
+        if (Math.max(w, h) < TAPE_MIN_ASPECT * Math.min(w, h) || c.entry.maxRelativeArea > TAPE_MAX_PAGE_SHARE) return false;
+        const ownArea = bboxArea(occ.bbox);
+        return (picturesByPage.get(occ.page) ?? []).some((other) => {
+          if (other === c) return false;
+          const under = other.entry.occurrences.find((o) => o.page === occ.page && o.index < occ.index && o.placement?.rotated === true);
+          if (under === undefined || ownArea > TAPE_MAX_SHARE_OF_PICTURE * bboxArea(under.bbox)) return false;
+          // Measured against the picture's box; when that takes in nearly all the strip (a picture turned steeply, its box wide of it), against
+          // the picture's own turned outline.
+          const onBox = intersectionArea(occ.bbox, under.bbox) / ownArea;
+          const on = onBox > TAPE_MAX_ON ? (tapeOnPicture(occ, under) ?? onBox) : onBox;
+          return on >= TAPE_MIN_ON && on <= TAPE_MAX_ON;
+        });
+      })
+      .map((c) => c.entry),
+  );
+
   // The windows of the book's design (see `DESIGN_WINDOW_REASON`): pictures cut by outlines of as many points, in boxes of the same size.
   const windows = results.flatMap((c) => {
     const occ = c.entry.occurrences[0];
@@ -1254,6 +1332,7 @@ function hideTinyAndCoveredPictures(results: readonly ClassifiedImage[], hideTin
     if ((c.classification === 'content' || c.classification === 'undecided') && (isCoverLettering(c) || isTitleLettering(c))) return { entry: c.entry, classification: 'decoration', reason: COVER_LETTERING_REASON, confidence: confidenceForReason(COVER_LETTERING_REASON) };
     if (designWindows.has(c.entry)) return { entry: c.entry, classification: 'decoration', reason: DESIGN_WINDOW_REASON, confidence: confidenceForReason(DESIGN_WINDOW_REASON) };
     if (fasteners.has(c.entry)) return { entry: c.entry, classification: 'decoration', reason: FASTENER_REASON, confidence: confidenceForReason(FASTENER_REASON) };
+    if (tapes.has(c.entry)) return { entry: c.entry, classification: 'decoration', reason: TAPE_OVER_CORNER_REASON, confidence: confidenceForReason(TAPE_OVER_CORNER_REASON) };
     if (groundsUnder.has(c.entry)) return { entry: c.entry, classification: 'decoration', reason: GROUND_UNDER_PICTURE_REASON, confidence: confidenceForReason(GROUND_UNDER_PICTURE_REASON) };
     const formPage =
       c.entry.occurrences[0] !== undefined &&

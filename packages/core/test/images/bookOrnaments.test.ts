@@ -51,8 +51,34 @@ describe('findBookOrnaments', () => {
   const of = (image: DecodedImage) => ({ style: measureInkStyle(image), width: image.width, height: image.height });
 
   it('hides the ornaments in the colour that six of the book share, and the strips of its frames with them', () => {
-    const book = [...Array.from({ length: 6 }, () => of(picture(100, 80, RED, 0.2))), of(picture(100, 100, SEPIA, 0.4)), of(picture(30, 120, SEPIA, 0.1))];
-    expect([...findBookOrnaments(book)].sort()).toEqual([0, 1, 2, 3, 4, 5, 7]);
+    const book = [...Array.from({ length: 6 }, () => of(picture(100, 80, RED, 0.2))), of(picture(100, 100, SEPIA, 0.4)), of(picture(12, 240, SEPIA, 0.1)), of(picture(30, 120, RED, 0.1))];
+    expect([...findBookOrnaments(book)].sort()).toEqual([0, 1, 2, 3, 4, 5, 7, 8]);
+  });
+
+  it('leaves a long thin sketch in pale sepia (a spear) beside them: a pale strip is a frame only as a thin line', () => {
+    const book = [...Array.from({ length: 6 }, () => of(picture(100, 80, RED, 0.2))), of(picture(30, 120, SEPIA, 0.1)), of(picture(120, 25, SEPIA, 0.1))];
+    expect([...findBookOrnaments(book)].sort()).toEqual([0, 1, 2, 3, 4, 5]);
+  });
+
+  it('hides a pale strip hanging from the page\'s margin with them: a pendant of the frame', () => {
+    const book = [...Array.from({ length: 6 }, () => of(picture(100, 80, RED, 0.2))), { ...of(picture(30, 120, SEPIA, 0.1)), edgeGap: 0.01 }, { ...of(picture(30, 120, SEPIA, 0.1)), edgeGap: 0.3 }];
+    expect([...findBookOrnaments(book)].sort()).toEqual([0, 1, 2, 3, 4, 5, 6]);
+  });
+
+  it('leaves the large sketches in the one colour of its ornaments: illustrations of a fifth of the page or more are no ornaments', () => {
+    const sketches = Array.from({ length: 6 }, () => ({ ...of(picture(100, 80, RED, 0.2)), pageShare: 0.3 }));
+    const caps = Array.from({ length: 6 }, () => ({ ...of(picture(100, 80, RED, 0.2)), pageShare: 0.02 }));
+    expect(findBookOrnaments(sketches).size).toBe(0);
+    expect([...findBookOrnaments([...sketches, ...caps])].sort((a, b) => a - b)).toEqual([6, 7, 8, 9, 10, 11]);
+  });
+
+  it('counts the pieces of one picture cut apart on its page as one picture: a sword in four pieces and two more are no style of the book', () => {
+    const at = (page: number, minY: number) => ({ ...of(picture(100, 80, RED, 0.2)), page, box: { minX: 300, maxX: 340, minY, maxY: minY + 120 } });
+    const sword = [at(56, 100), at(125, 100), at(125, 220), at(125, 340), at(125, 460), at(128, 100)];
+    expect(findBookOrnaments(sword).size).toBe(0);
+    // Two flourishes of one page stand apart: each counts.
+    const flourishes = [at(5, 100), at(5, 400), at(6, 100), at(6, 400), at(7, 100), at(8, 100), at(8, 400)];
+    expect(findBookOrnaments(flourishes).size).toBe(7);
   });
 
   it('leaves a book with a few red pictures (a seal, a logo) as it is, and its strips too', () => {

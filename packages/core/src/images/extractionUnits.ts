@@ -6,7 +6,7 @@ import { confidenceForReason, isBackdropShape, isTranslucentEverywhere, type Cla
 import { findRuleFrame, findVectorFigures } from './vectorFigures.js';
 import { CO_MEMBER_SIGNIFICANT_AREA } from './strategy.js';
 import type { ExtractionUnit } from './extractionTypes.js';
-import { isPanelBehindFigure, partitionCandidatesIntoGroups } from './extractionPieces.js';
+import { isBlendedEverywhere, isPanelBehindFigure, partitionCandidatesIntoGroups } from './extractionPieces.js';
 import { CLUSTER_AREA_SAFEGUARD_THRESHOLD, LARGE_VECTOR_AREA_THRESHOLD, textCoverage } from './extractionLooks.js';
 import { LINE_DRAWING_MAX_UNIT_PAGE_SHARE } from './extractionJoins.js';
 
@@ -106,7 +106,8 @@ export function topOccurrenceOnPage(entry: ImageEntry, page: number): ImageEntry
  * though: when the largest member is painted translucent AND nobody found it to be content (a faint mark below
  * the share of the page from which a picture is taken for content, laid behind a pinned photo) and the unit also
  * holds a photo of consequence (a masked picture painted solid, at least `CO_MEMBER_SIGNIFICANT_AREA` of the
- * page), the unit stands for that photo. Taking the watermark's raw resource would swap the photo for the mark,
+ * page), the unit stands for that photo. So it does when the largest member is blended into the page (a diagram multiplied over the
+ * paper, a handout pinned over it). Taking the watermark's raw resource would swap the photo for the mark,
  * and rendering the union copies the page's text into the image. Measured on a real rulebook: the watermarks
  * behind pinned photos are 8%-10% of the page and undecided; a translucent emblem that is content (25% of the
  * page, with a splatter over it and a blank paper sheet under it) keeps being the picture of its unit.
@@ -114,8 +115,8 @@ export function topOccurrenceOnPage(entry: ImageEntry, page: number): ImageEntry
 export function pickUnitRepresentative(group: readonly ClassifiedImage[], maskedObjIds: ReadonlySet<string>): ClassifiedImage {
   const larger = (best: ClassifiedImage, cur: ClassifiedImage): ClassifiedImage => (cur.entry.maxRelativeArea > best.entry.maxRelativeArea ? cur : best);
   const largest = group.reduce(larger);
-  if (!isTranslucentEverywhere(largest.entry) || largest.classification !== 'undecided') return largest;
-  const solidPhotos = group.filter((c) => !isTranslucentEverywhere(c.entry) && c.entry.maxRelativeArea >= CO_MEMBER_SIGNIFICANT_AREA && c.entry.objId !== null && maskedObjIds.has(c.entry.objId));
+  if (!(isTranslucentEverywhere(largest.entry) || isBlendedEverywhere(largest.entry)) || largest.classification !== 'undecided') return largest;
+  const solidPhotos = group.filter((c) => !isTranslucentEverywhere(c.entry) && !isBlendedEverywhere(c.entry) && c.entry.maxRelativeArea >= CO_MEMBER_SIGNIFICANT_AREA && c.entry.objId !== null && maskedObjIds.has(c.entry.objId));
   return solidPhotos.length > 0 ? solidPhotos.reduce(larger) : largest;
 }
 

@@ -3,7 +3,9 @@
  *
  *   npm run measure:images -- run <folder or PDFs...>     analyse the PDFs, record what was offered and what was hidden
  *   npm run measure:images -- label                       write label.html: mark each picture as wanted, wanted but
- *                                                          taken wrongly, or not wanted
+ *                                                          taken wrongly, or not wanted (--baseline <run>: a labelled
+ *                                                          picture offered or hidden otherwise than in that run needs
+ *                                                          a look again too)
  *   npm run measure:images -- report                      precision and recall against the labels, and what changed
  *                                                          since the previous run
  *
@@ -198,8 +200,8 @@ async function measureOne(file: string, docId: string, runDir: string, thumbDir:
         writeFileSync(thumbFile, canvas.toBuffer('image/jpeg', 70));
       }
       result.images.push({
-        page: first.page,
-        bbox: first.bbox,
+        page: (image.placement ?? first).page,
+        bbox: (image.placement ?? first).bbox,
         hash: image.contentHash,
         verdict,
         classification: image.classification,
@@ -332,6 +334,13 @@ function commandLabel(options: ReadonlyMap<string, string>): void {
   // --skip-rules a,b leaves out those made by these rules alone.
   const skipped = new Set((options.get('skip-rules') ?? '').split(',').filter(Boolean));
   const traced = (image: MeasuredImage): boolean => (image.madeBy ?? []).some((rule) => !skipped.has(rule));
+  // With --baseline: what that run did with each picture (by its page and pixels), to show the labelled ones whose verdict changed since.
+  const baselineRun = options.get('baseline');
+  const verdictBefore = new Map<string, Verdict>();
+  if (baselineRun !== undefined) {
+    if (!runsOf(out).includes(baselineRun)) throw new Error(`no such run in ${out}: ${baselineRun}`);
+    for (const doc of readRun(out, baselineRun)) for (const image of doc.images) verdictBefore.set(`${doc.docId}|${image.page}|${image.hash}`, image.verdict);
+  }
   const docs = readRun(out, run)
     .filter((doc) => !doc.error && (!options.has('traced') || doc.images.some(traced)))
     .map((doc) => {
@@ -344,15 +353,28 @@ function commandLabel(options: ReadonlyMap<string, string>): void {
         pages: doc.pages,
         missed: known.missed ?? 0,
         // Labels of pictures this run did not produce are kept as they are, so that labelling one run loses nothing of another;
-        // but not one whose place a picture of this run takes that is labelled itself (the same thing, taken another way since).
-        carried: unmatched.filter((l) => !doc.images.some((image) => image.page === l.page && image.verdict !== 'hidden' && labelOf.has(image) && !changed.has(image) && iou(image.bbox, l.bbox) >= STALE_MIN_IOU)),
+        // but not one whose place a picture of this run takes that is labelled itself (the same thing, taken another way since), nor a
+        // wanted piece within a wanted picture of this run taken whole (see `WITHIN_WHOLE_MIN_SHARE`).
+        carried: unmatched.filter(
+          (l) =>
+            !doc.images.some((image) => {
+              if (image.page !== l.page || image.verdict === 'hidden' || !labelOf.has(image) || changed.has(image)) return false;
+              if (iou(image.bbox, l.bbox) >= STALE_MIN_IOU) return true;
+              const w = Math.min(l.bbox.maxX, image.bbox.maxX) - Math.max(l.bbox.minX, image.bbox.minX);
+              const h = Math.min(l.bbox.maxY, image.bbox.maxY) - Math.max(l.bbox.minY, image.bbox.minY);
+              return l.want && labelOf.get(image)!.want && w > 0 && h > 0 && w * h >= WITHIN_WHOLE_MIN_SHARE * (l.bbox.maxX - l.bbox.minX) * (l.bbox.maxY - l.bbox.minY);
+            }),
+        ),
         // A picture that changed since it was labelled comes back without a label, with the old one shown as a hint.
         images: [...shown]
           .sort((a, b) => a.page - b.page)
           .map((image) => {
             const label = labelOf.get(image);
             const stale = changed.has(image);
-            return { ...image, want: stale ? null : (label?.want ?? null), bad: !stale && label?.bad === true, note: stale ? '' : (label?.note ?? ''), was: stale ? (label?.want ?? null) : null, wasBad: stale && label?.bad === true };
+            // A labelled picture the baseline offered and this run hides, or the other way round (a picture judged while it was hidden).
+            const before = baselineRun === undefined ? undefined : verdictBefore.get(`${doc.docId}|${image.page}|${image.hash}`);
+            const verdictWas = label !== undefined && !stale && before !== undefined && (before === 'hidden') !== (image.verdict === 'hidden') ? before : null;
+            return { ...image, want: stale ? null : (label?.want ?? null), bad: !stale && label?.bad === true, note: stale ? '' : (label?.note ?? ''), was: stale ? (label?.want ?? null) : null, wasBad: stale && label?.bad === true, verdictWas };
           }),
       };
     });
@@ -410,7 +432,7 @@ function refreshCount() {
   const all = DATA.docs.flatMap((d) => d.images);
   document.getElementById('count').textContent = all.filter((i) => i.want !== null).length + ' of ' + all.length + ' labelled, ' + all.filter((i) => i.want && i.bad).length + ' taken wrongly — run ' + DATA.run;
 }
-const needsLabel = (image) => image.want === null;
+const needsLabel = (image) => image.want === null || image.verdictWas !== null;
 function applyFilter() {
   const only = document.getElementById('todo').checked;
   for (const section of document.querySelectorAll('.doc')) {
@@ -460,6 +482,7 @@ for (const doc of DATA.docs) {
     detail.textContent = image.width + '×' + image.height + ' ' + (image.madeBy ? image.madeBy.join(', ') : image.rule || image.classification);
     detail.title = detail.textContent;
     if (image.was !== null) { verdict.textContent += ' — CHANGED (was ' + (image.was ? 'wanted' : 'not wanted') + ')'; card.style.background = '#fff3c4'; }
+    if (image.verdictWas !== null) { verdict.textContent += ' — was ' + image.verdictWas + ', check the label'; card.style.background = '#dcecff'; }
     const note = document.createElement('input');
     note.placeholder = 'what is wrong with it?'; note.value = image.note || '';
     note.addEventListener('click', (ev) => ev.stopPropagation());
@@ -523,7 +546,7 @@ interface Score {
   changed: number;
   /** Wanted and reachable, but taken wrongly (a wrong crop, the page's text in it, two things joined). */
   wrong: number;
-  /** Wanted pictures now hidden because wanted pictures cut out of them are offered instead: neither found nor lost. */
+  /** Wanted pictures now hidden because wanted pictures cut out of them, or a wanted picture they are a piece of, are offered instead: neither found nor lost. */
   replaced: number;
   /** Wanted labels that match no picture now, while a picture lies in their place (taken another way since): to be judged again. */
   stale: number;
@@ -532,12 +555,24 @@ interface Score {
 /** The figures of one document, and its pictures that are wanted but taken wrongly (with their labels). */
 /** A wanted label that matches no picture is stale when a picture now overlaps its place this much (IoU) at least. */
 const STALE_MIN_IOU = 0.3;
+/** A wanted piece lies within a picture taken whole when this share of it at least lies over that picture. */
+const WITHIN_WHOLE_MIN_SHARE = 0.8;
 
 function scoreOf(doc: DocResult, labels: Labels): { score: Score; wronglyTaken: { image: MeasuredImage; label: Label }[] } {
   const known = labels.docs[doc.docId] ?? { images: [] };
   const { labelOf, unmatched, changed } = matchLabels(doc.images, known.images);
-  // A wanted label that matches nothing now is lost, unless a picture lies in its place (the same thing taken another way).
-  const inPlace = (l: Label): boolean => doc.images.some((image) => image.page === l.page && image.verdict !== 'hidden' && iou(image.bbox, l.bbox) >= STALE_MIN_IOU);
+  // A wanted piece (a part of a portrait labelled when the portrait came in parts) that lies within a wanted picture taken now is taken with
+  // it: not lost.
+  const withinTakenWhole = (page: number, box: Box): boolean =>
+    doc.images.some((other) => {
+      if (other.page !== page || other.verdict === 'hidden' || labelOf.get(other)?.want !== true) return false;
+      const w = Math.min(box.maxX, other.bbox.maxX) - Math.max(box.minX, other.bbox.minX);
+      const h = Math.min(box.maxY, other.bbox.maxY) - Math.max(box.minY, other.bbox.minY);
+      return w > 0 && h > 0 && w * h >= WITHIN_WHOLE_MIN_SHARE * (box.maxX - box.minX) * (box.maxY - box.minY);
+    });
+  // A wanted label that matches nothing now is lost, unless a picture lies in its place (the same thing taken another way) or it lies within
+  // a wanted picture taken whole.
+  const inPlace = (l: Label): boolean => doc.images.some((image) => image.page === l.page && image.verdict !== 'hidden' && iou(image.bbox, l.bbox) >= STALE_MIN_IOU) || withinTakenWhole(l.page, l.bbox);
   const unmatchedWanted = unmatched.filter((l) => l.want);
   const stale = unmatchedWanted.filter(inPlace).length;
   const score: Score = { labelled: 0, found: 0, lost: (known.missed ?? 0) + unmatchedWanted.length - stale, noise: 0, offeredLabelled: 0, unlabelled: 0, changed: 0, wrong: 0, replaced: 0, stale };
@@ -578,7 +613,7 @@ function scoreOf(doc: DocResult, labels: Labels): { score: Score; wronglyTaken: 
       wronglyTaken.push({ image, label });
     }
     if (label.want && image.verdict === 'hidden') {
-      if (replacedByCuts(image)) score.replaced++;
+      if (replacedByCuts(image) || withinTakenWhole(image.page, image.bbox)) score.replaced++;
       else score.lost++;
     }
     if (!label.want && image.verdict === 'offered') score.noise++;
@@ -667,8 +702,13 @@ function commandReport(options: ReadonlyMap<string, string>): void {
 const [command, ...rest] = process.argv.slice(2);
 const { positional, options } = parseArgs(rest);
 try {
-  if (command === 'one') await measureOne(positional[0]!, positional[1]!, positional[2]!, positional[3]!);
-  else if (command === 'run') await commandRun(positional, options);
+  if (command === 'one') {
+    await measureOne(positional[0]!, positional[1]!, positional[2]!, positional[3]!);
+    // Its result written (synchronously, all of it), the process is killed outright rather than left to exit: on one book of two pages, its
+    // rasters over 4000 px, about one full run in three hung for good in \`process.exit\` itself, at no CPU, its result already on disk (the
+    // teardown of the native canvas and of the thread pool it encodes on). Nothing is left to do that an exit would do.
+    process.kill(process.pid, 'SIGKILL');
+  } else if (command === 'run') await commandRun(positional, options);
   else if (command === 'label') commandLabel(options);
   else if (command === 'report') commandReport(options);
   else {

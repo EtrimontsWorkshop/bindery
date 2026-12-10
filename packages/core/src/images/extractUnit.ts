@@ -1,6 +1,6 @@
 import { clipPathBBox, isQuadrilateralClip, type ClipInfo } from '../inventory/clipPaths.js';
 import { rectArea, rectIntersection, unionRect, type Matrix, type Rect } from '../geometry.js';
-import type { ImageEntry } from '../inventory/imageRegistry.js';
+import type { ImageEntry, ImageOccurrence } from '../inventory/imageRegistry.js';
 import type { Diagnostic } from '../text/types.js';
 import { confidenceForReason, FASTENER_REASON, EXTREME_ASPECT_RATIO_DECORATION_THRESHOLD, FLUSH_UNDECIDED_REASON, FULL_PAGE_DOCUMENT_REASON, LARGE_MASKED_CUTOUT_REASON, TEXT_OVER_SMALL_REASON, LARGE_TRANSLUCENT_PANEL_REASON, isBackdropShape, isTranslucentEverywhere } from './classify.js';
 import { AUTOCROP_BRIGHTEN, brightenCroppedImage } from './brightenImage.js';
@@ -10,10 +10,10 @@ import { looksLikeInkSplatter } from './inkSplatter.js';
 import { isPartOfSheet, looksLikeCoveredDocument, measureRasterText } from './rasterText.js';
 import { shrinkToCenter, type ClassifiedImage } from './classify.js';
 import { applyClipToImage, clipShowsWholePicture, renderThroughRectangularClip } from './clipMask.js';
-import { cropDecodedImage, detectContentBounds, trimDarkSurround, trimTransparentMargins } from './cropUniformMargins.js';
+import { cropDecodedImage, detectContentBounds, trimDarkSurround, trimTransparentMargins, withoutBlankUnderCover, withoutTitleBandAtFoot } from './cropUniformMargins.js';
 import { coverWithRaster } from './coverWithRaster.js';
 import { straightenTiltedPicture } from './tiltedRectangle.js';
-import { askewRectangleOfPainting, envelopeOf, nearlyRectangleOf } from './askewCard.js';
+import { askewRectangleOf, askewRectangleOfPainting, clearBeyondCard, envelopeOf, nearlyRectangleOf, rasterShowsAt } from './askewCard.js';
 import { renderRotatedRegion, type RotatedPdfRegion } from './renderRotatedRegion.js';
 import { findPhotoInDocument } from './photoInDocument.js';
 import { areNamedItems, findItemsOnBlank, withoutBoxes } from './itemsOnBlank.js';
@@ -21,10 +21,15 @@ import { ruleTrace } from './ruleTrace.js';
 import { isSolidCutOut } from './solidCutOut.js';
 import { findDrawingsOnGround, findPicturesOnGround, PAGE_RASTER_MIN_PAGE_SHARE, type PixelRect } from './picturesOnGround.js';
 import { findSingleCardOnGround } from './singleCardOnGround.js';
+import { findSheetAroundPrint, findTopSheetByItsLines } from './topSheetOfStack.js';
+import { findPrintOnGround } from './printOnGround.js';
 import { envelopeOfCard, findCardsOnGround, takeCard, type CardQuad } from './cardsOnGround.js';
-import { dominantTextAngle, standUpSidewaysDocument, turnUpright } from './readingTurn.js';
+import { dominantTextAngle, sidewaysPageAngle, standUpSidewaysDocument, turnUpright, upsideDownAngle } from './readingTurn.js';
 import { sidewaysLettering, standUpLettering } from './sidewaysText.js';
 import { detectGrid } from './detectGrid.js';
+import { FADED_MAX_WIDTH_SHARE, FADED_STRIP_MIN_ASPECT, PAINTED_DENSE_MIN_SHARE, PAINTED_ON_TILES_REASON, isFadedFigureStrip } from './paintedOnTiles.js';
+import { LAYERS_IN_ONE_WINDOW_REASON } from './layersInOneWindow.js';
+import { SHEETS_SIDE_BY_SIDE_REASON } from './sheetsSideBySide.js';
 import type { EncodedImage, ImageEncoder } from './encodeImage.js';
 import { isBlankSheet } from './blankSheet.js';
 import type { DecodedImage } from './normalizeDecodedImage.js';
@@ -35,14 +40,33 @@ import { drawnShare, isBareDarkTexture, isColorfulPicture, isDrawingOnPanel, isP
 import { FULL_EXTENT_BOUNDS, innerVisibleBounds, tightenToVisible } from './opaqueBounds.js';
 import { measureInkStyle, type InkStyle } from './bookOrnaments.js';
 import { extractDirect, probeIntrinsicLongEdgePx, probeIntrinsicSizePx, probeOpaqueBounds, probeOpaquePixelStats, probeRawLook, probeOpaqueFraction, probeRawImage, waitForObjects, type PdfPageForExtract } from './extract.js';
-import { computeContentHash, computeDarkOpaqueShare, computeCentreDetail, NIGHT_SCENE_MIN_AREA, computeWhiteOpaqueShare, computeLuminanceStdDev, computeVisibleLuminanceStdDev, computeVisibleMeanLuminance, computeOpaqueFraction, computeUniformColorFraction, computeSmoothnessMetrics, type PreparedEntryForFinalize } from './finalize.js';
+import { computeContentHash, computeDarkOpaqueShare, computeCentreDetail, NIGHT_SCENE_MIN_AREA, computeWhiteOpaqueShare, computeLuminanceStdDev, computeVisibleLuminanceStdDev, computeVisibleMeanLuminance, computeOpaqueFraction, computeUniformColorFraction, computeSmoothnessMetrics, placementOnPage, type PreparedEntryForFinalize } from './finalize.js';
 import type { RegionRenderer } from './regionRenderer.js';
 import { computeTargetLongEdgePx } from './renderResolution.js';
-import { CO_MEMBER_SIGNIFICANT_AREA, decideExtractionStrategy } from './strategy.js';
+import { CO_MEMBER_SIGNIFICANT_AREA, decideExtractionStrategy, type StrategyDecision } from './strategy.js';
 import type { BuildImageExtractionOptions, ExtractionUnit, InventoryForImages } from './extractionTypes.js';
 import { CARD_REASON, COVERED_MEMBER_MIN_COVER, COVER_MIN_OPAQUE_FRACTION, CUTOUT_TEXT_MIN_COVERAGE, FIGURE_MAX_WHITE_SHARE, PANEL_BEHIND_PICTURE_MIN_AREA_SHARE, PAPER_OVERLAY_MIN_COVER_OF_PICTURE, TEXT_OVER_PICTURE_MIN_OPAQUE_FRACTION, VECTOR_FIGURE_REASON, alternativeRepresentatives, compositionMembers, isPaperOverlay, syntheticVectorOnlyEntry, topOccurrenceOnPage, withSolidRepresentativeOfBackdrop } from './extractionUnits.js';
 import { BANNER_MAX_RAW_STDDEV, CLIP_CUT_MIN_REMAINING_SHARE, COVER_MIN_PAGE_SHARE, CUT_OUT_MAX_OPAQUE_FRACTION, CUT_OUT_OUTLINE_MIN_POINTS, DARK_CUTOUT_MAX_MEAN_LUMINANCE, DARK_CUTOUT_MAX_STDDEV, DOCUMENT_UNDER_PICTURE_MIN_COVER, EDGE_DOCUMENT_REASON, EDGE_FIGURE_MIN_PIXELS, EDGE_FIGURE_REASON, EDGE_STRIP_MIN_REPRESENTATIVE_AREA, FLUSH_CARD_MIN_TEXT_COVERAGE, HIGH_TEXT_COVERAGE_REASON, LARGE_CUTOUT_MIN_OPAQUE_FRACTION, MAP_UNDER_LABELS_MIN_MEAN_LUMINANCE, MASK_TILTED_RECTANGLE_MAX_TEXT_COVERAGE, NEIGHBOUR_CARD_MAX_AREA, NEIGHBOUR_CARD_MIN_OVERLAP, NOTE_MAX_AREA, NOTE_PIECE_MIN_TEXT_CROSSING, PAPER_CARD_MIN_MEAN_LUMINANCE, PAPER_NOTE_MIN_CENTER_COVERAGE, PAPER_UNDER_PICTURE_EDGE_INSET, PAPER_UNDER_PICTURE_MAX_STDDEV, PAPER_UNDER_PICTURE_MIN_COVER, PICTURE_OVER_CARD_MAX_WORD_COVERAGE, PICTURE_OVER_CARD_MIN_AREA, SAME_FOOTPRINT_MIN_SHARE, TEXT_COVERED_BACKDROP_REASON, TEXT_FILLS_BOX_MIN_COVERAGE, TEXT_PANEL_CENTER_MIN_COVERAGE, TEXT_PANEL_MAX_AREA, TEXT_PANEL_MAX_RAW_SATURATION, TEXT_PANEL_MAX_RAW_STDDEV, TEXT_PANEL_MIN_TEXT_COVERAGE, TEXT_PANEL_STYLE_MIN_COVERAGE, TEXT_PANEL_TINTED_MAX_RAW_SATURATION, TEXT_PANEL_TINTED_MAX_RAW_STDDEV, TEXT_RUNS_PAST_PICTURE_MIN_SHARE, TIGHTEN_MIN_OPAQUE_FRACTION, TIGHTEN_MIN_TEXT_BESIDE_SHARE, TIGHTEN_MIN_TEXT_COVERAGE, TURN_MIN_WORD_COVERAGE, WRITTEN_PAPER_MAX_CROSSING_SHARE, WRITTEN_PAPER_MAX_RASTER_LINES, WRITTEN_PAPER_MAX_VECTOR_COVER, WRITTEN_PAPER_MIN_OPAQUE_FRACTION, WRITTEN_PAPER_MIN_PAGE_SHARE, WRITTEN_PAPER_MIN_SIDE_PT, WRITTEN_PAPER_MIN_WORD_COVERAGE, WRITTEN_PAPER_VECTOR_MAX_PAGE_SHARE, isBackdropOfCardsAbove, isBackdropOfTextBesideRepresentative, isCoverText, isDocumentPaper, isFadedPaperOverlay, isFadedPaperVignette, isFlushCardOfText, isHeadingBannerText, isLabelledPicture, isLongStrip, labelsOfPicture, labelsOnBlankCount, LABELLED_PICTURE_MIN_LABELS_ON_PICTURE, LABELS_ON_PICTURE_MIN_SHARE, isPhotoUnderNotes, isSmallPieceBesideRepresentative, isTextOverPicture, isTextPanel, isWrittenPaper, looksLikePlainTextCard, maskResourceLetsMostThrough, rawResourceFitsPlacement, textCoverage, textCrossesRegionEdge, textCrossingShare } from './extractionLooks.js';
-import { ASLANT_HALF_REASON, BOOK_PROP_MAX_DRAWN_SHARE, BOOK_PROP_MAX_TEXT_COVERAGE, BOOK_PROP_MIN_BLANK_GROUND_SHARE, BOOK_PROP_MIN_PAPER_STAIN_SHARE, DRAWING_UNDER_PAGE_TEXT_MAX_CHROMA, DRAWING_UNDER_PAGE_TEXT_MIN_STDDEV, DRAWING_UNDER_PAGE_TEXT_MIN_WHITE, FRAME_MIN_TEXT_COVERAGE, GRID_PICTURE_REASON, LINE_DRAWING_REASON, PROP_MAX_ASPECT, PROP_MAX_PAGE_SHARE, PROP_MIN_BLANK_GROUND_SHARE, PROP_MIN_OFF_PAGE_SHARE, blankGroundShare, isFlatFill, isFrameOfTextBox, looksLikeDocumentImage, looksLikeWrittenImage, meanUnderBoxes, offPageShare, paperGroundShare, readsAsDocument } from './extractionJoins.js';
+import { ASLANT_HALF_REASON, BOOK_PROP_MAX_DRAWN_SHARE, BOOK_PROP_MAX_TEXT_COVERAGE, BOOK_PROP_MIN_BLANK_GROUND_SHARE, BOOK_PROP_MIN_PAPER_STAIN_SHARE, DRAWING_UNDER_PAGE_TEXT_MAX_CHROMA, DRAWING_UNDER_PAGE_TEXT_MIN_STDDEV, DRAWING_UNDER_PAGE_TEXT_MIN_WHITE, FRAME_MIN_TEXT_COVERAGE, GRID_PICTURE_REASON, LINE_DRAWING_REASON, MAP_GROUND_MIN_SHARE, MAP_MIN_DRAWINGS, PROP_MAX_ASPECT, PROP_MAX_PAGE_SHARE, PROP_MIN_BLANK_GROUND_SHARE, PROP_MIN_OFF_PAGE_SHARE, blankGroundShare, isFlatFill, isFrameOfTextBox, looksLikeDocumentImage, looksLikeWrittenImage, meanUnderBoxes, offPageShare, paperGroundShare, readsAsDocument } from './extractionJoins.js';
+
+/**
+ * A drawing of lines over a ground (see `LINE_DRAWING_REASON`) on which the page's text covers less than this share of its box, none of it on its middle,
+ * is a picture whose ground is printed again under other drawings (a blueprint), not a card of the layout. Measured: two blueprints over one ground 0.10
+ * and 0.14, a frame of the layout drawn over a panel 0.25.
+ */
+export const DRAWING_OVER_GROUND_MAX_TEXT_COVERAGE = 0.2;
+/**
+ * ... and when no other picture of the page (of this share of the page at least) lies on it over this share of the smaller of the two. A picture in many
+ * layers, each layer a unit (a plan of a house, a map and its pieces), is left as before: which of its renders is the picture is not read here. Measured
+ * on two books: the blueprints alone on their pages, the pieces of layered maps and plans covered 0.5-1.0 by others.
+ */
+export const DRAWING_OVER_GROUND_MAX_OTHER_OVERLAP = 0.5;
+export const DRAWING_OVER_GROUND_OTHER_MIN_PAGE_SHARE = 0.02;
+
+/** Whether a unit is a drawing of lines over a ground with only a few words of the page on it, none on its middle, that no other picture of the page lies on (see `DRAWING_OVER_GROUND_MAX_TEXT_COVERAGE`). */
+export function isDrawingOverGround(reason: string, textCoverageOfBox: number, textCoverageOfMiddle: number, overlappedByOther: boolean): boolean {
+  return reason === LINE_DRAWING_REASON && !overlappedByOther && textCoverageOfBox < DRAWING_OVER_GROUND_MAX_TEXT_COVERAGE && textCoverageOfMiddle < TEXT_PANEL_CENTER_MIN_COVERAGE;
+}
 
 
 /** A sheet of items rendered from the page carries the page's words over this share of it at most (measured: 0.02 and 0.03 on two sheets; pages of text with a picture 0.07 and more). */
@@ -142,6 +166,29 @@ const MARKERS_MIN_COUNT = 4;
 const MARKER_MAX_CHARS = 2;
 /** ...with this many other words on it at most (the map's title); a map with the names of its places has more. */
 const MARKERS_MAX_OTHER_WORDS = 2;
+/**
+ * The top sheet of a stack whose text the page sets at the sheet's turn: the page's words turned this many degrees at least and at most, this
+ * many of them at least, within this many degrees of their median turn.
+ */
+/** A card laid askew whose raster is transparent over this share of it at least is of its own shape (a torn scrap), not a rectangle. */
+const CARD_SHAPE_MIN_TRANSPARENT_SHARE = 0.05;
+/** ...and is taken without what shows beyond it when at most this share of the page's text on its region lies off it. */
+const CARD_SHAPE_MAX_TEXT_OFF_SHARE = 0.1;
+/**
+ * A picture painted over a sheet covers it (see `paperUnderPicture`) when this share of its raster at least is opaque. Measured: the frames
+ * with the labels of pale maps 0.04-0.06; photographs cut out by a soft mask over a bare sheet 0.11-0.43. Only a layer laid over this share of
+ * the sheet at least is judged so (the labels' frame covers all of its map; a map's own frame over a part of a blank sheet: 0.24-0.41, 0.09).
+ */
+const PAPER_COVER_MIN_OPAQUE_FRACTION = 0.1;
+const PAPER_COVER_LAYER_MIN_SHARE = 0.9;
+/** A texture blended under a cut-out figure lies within the figure's box over this share of its own box at least (see `texturesUnderFigure`). */
+const TEXTURE_UNDER_FIGURE_MIN_INSIDE = 0.8;
+const STACK_TEXT_MIN_TURN_DEG = 1;
+const STACK_TEXT_MAX_TURN_DEG = 15;
+const STACK_TEXT_MIN_WORDS = 20;
+const STACK_TEXT_SAME_TURN_DEG = 1;
+/** A card turned more than this many degrees is straightened only when none of the page's text lies round it (a drawing set aslant in a column is not a card). */
+const ASKEW_CARD_STEEP_TILT_DEG = 20;
 const ASKEW_CARD_MIN_WORDS_ON = 3;
 /** A word of the page on the card turned by more than this many degrees from upright, upside down or on its side is written aslant on it. */
 const ASKEW_CARD_ASLANT_WORD_MIN_DEG = 5;
@@ -149,6 +196,27 @@ const ASKEW_CARD_ASLANT_WORD_MIN_DEG = 5;
 const ASKEW_CARD_ASLANT_WORD_MIN_CHARS = 4;
 const ASKEW_CARD_ASLANT_MAX_PAGE_SHARE = 0.5;
 const ASKEW_CARD_MIN_PATHS_ON = 20;
+/**
+ * A raster turned slightly whose pixels are mostly see-through is a thing cut out (a gun drawn on its own, set a little aslant among the page's
+ * callouts), not a card: the lines the page draws round it are not drawn on it (what the page writes or lays on it still is). Measured:
+ * 0.31-0.40 for cut-out guns; a card is opaque but for its edge.
+ */
+const ASKEW_CARD_MIN_OPAQUE_FRACTION = 0.6;
+/** Pictures laid on a thing cut out (see `ASKEW_CARD_MIN_OPAQUE_FRACTION`) make it drawn on when they cover this share of it at least, together. Measured: 0.02 for a spear's head on a figure; 0.44-0.52 for portraits in seals, 0.3 and more for photos on strips of paper. */
+const ASKEW_CUT_OUT_MIN_PICTURES_SHARE = 0.1;
+
+/** Whether a raster whose pixels are opaque over this share of it (`null`: not known) is a thing cut out rather than a card (see `ASKEW_CARD_MIN_OPAQUE_FRACTION`). */
+export function isCutOutRaster(opaqueFraction: number | null): boolean {
+  return opaqueFraction !== null && opaqueFraction < ASKEW_CARD_MIN_OPAQUE_FRACTION;
+}
+
+/**
+ * The matrix a painting lays its raster with (the unit square onto the page): its own when it is turned, else the one its clip records (a
+ * clipped raster keeps its matrix there), else its upright box.
+ */
+export function rasterMatrixOfPainting(o: Pick<ImageOccurrence, 'bbox' | 'ctm' | 'clip' | 'placement'>): Matrix {
+  return o.ctm ?? o.clip?.ctm ?? uprightMatrix(o.bbox, o.placement?.flipX === true, o.placement?.flipY === true);
+}
 /**
  * A raster over the whole page that the page draws on in this many paths at least (a blueprint of a tower with the maps pinned to it,
  * drawn in vectors over a sheet of paper painted in the raster: 4,300 paths), with this much text on the page at most (its labels; a page
@@ -167,6 +235,30 @@ interface GroundPictures {
   rects: PixelRect[];
   drawings: boolean;
   cards?: CardQuad[];
+  /** The one sheet laid on the paper (see `singleCardOnGround.ts`). */
+  sheet?: boolean;
+}
+/**
+ * A sheet cut out of the page's paper whose writing the page draws over it (a letter whose words, set as the page's text or drawn as glyphs,
+ * lie over a blank sheet in the raster) is taken from the page's render, with the writing: the render differs from the raster's pixels by
+ * `SHEET_WRITTEN_PIXEL_DIFF` at least (mean of the three channels) in this share of the sheet at least. Measured on two books: the raster's
+ * sheet alone, cut from its pixels, came blank.
+ */
+const SHEET_WRITTEN_MIN_SHARE = 0.01;
+const SHEET_WRITTEN_PIXEL_DIFF = 48;
+/** The share of `a` (sampled on a grid of 128 by 128) that differs from `b`, of other size, by `SHEET_WRITTEN_PIXEL_DIFF` at least. */
+export function differingShare(a: DecodedImage, b: DecodedImage): number {
+  const n = 128;
+  let differ = 0;
+  for (let j = 0; j < n; j++) {
+    for (let i = 0; i < n; i++) {
+      const pa = (Math.min(a.height - 1, Math.floor(((j + 0.5) / n) * a.height)) * a.width + Math.min(a.width - 1, Math.floor(((i + 0.5) / n) * a.width))) * 4;
+      const pb = (Math.min(b.height - 1, Math.floor(((j + 0.5) / n) * b.height)) * b.width + Math.min(b.width - 1, Math.floor(((i + 0.5) / n) * b.width))) * 4;
+      const d = (Math.abs(a.rgba[pa]! - b.rgba[pb]!) + Math.abs(a.rgba[pa + 1]! - b.rgba[pb + 1]!) + Math.abs(a.rgba[pa + 2]! - b.rgba[pb + 2]!)) / 3;
+      if (d >= SHEET_WRITTEN_PIXEL_DIFF) differ++;
+    }
+  }
+  return differ / (n * n);
 }
 const PAGE_DRAWING_MAX_CHARS = 700;
 const ASKEW_CARD_MIN_PICTURES_ON = 1;
@@ -195,7 +287,7 @@ const LABELLED_PICTURE_MAX_PAGE_SHARE = 0.9;
  */
 const LABELLED_SHEET_MAX_RAW_STDDEV = 16;
 const LABELLED_SHEET_MIN_TEXT_COVERAGE = 0.15;
-import { CLIPPED_PIECES_REASON, ORNAMENT_MAX_AREA, PAPER_PIECES_MIN_PAGE_SHARE, PAPER_PIECE_EDGE_PT, PAPER_PIECE_MAX_PAGE_SHARE, PAPER_PIECE_MAX_WORD_COVERAGE, PAPER_PIECE_MIN_MEAN_LUMINANCE, SLICED_PICTURE_REASON, extendToEdgeOrnaments, unitPageShareOf } from './extractionPieces.js';
+import { CLIPPED_PIECES_REASON, ORNAMENT_MAX_AREA, PAPER_PIECES_MIN_PAGE_SHARE, PAPER_PIECE_EDGE_PT, PAPER_PIECE_MAX_PAGE_SHARE, PAPER_PIECE_MAX_WORD_COVERAGE, PAPER_PIECE_MIN_MEAN_LUMINANCE, SLICED_PICTURE_REASON, extendToEdgeOrnaments, unitPageShareOf, uprightMatrix } from './extractionPieces.js';
 
 /**
  * What extracting a unit reads of the run and of the page it is on. `buildImageExtraction.ts` builds one per page.
@@ -361,7 +453,19 @@ async function composeUnit(scope: UnitScope, plannedUnit: ExtractionUnit) {
       if (classifiedByEntry.get(m)?.reason !== FLUSH_UNDECIDED_REASON || (unit.representativeEntry?.maxRelativeArea ?? 0) < EDGE_STRIP_MIN_REPRESENTATIVE_AREA) return false;
       return isBackdropOfTextBesideRepresentative(box, repOwnBox, textCoverage(box, textBlockBoxesByPage.get(pageNumber)));
     };
-    const beside = unit.memberEntries.filter((m) => isDecorationBesideRepresentative(m) || isEdgeStripOverRepresentative(m) || isTextBackdropBesideRepresentative(m));
+    // A texture blended into the page under a figure cut out of its ground (a splash of grey behind a character, painted before it, within its box) is
+    // the page's decoration: the figure is taken by its own pixels, as a reader copying it gets it, not rendered with the splash and the page's text.
+    const repOwn = unit.representativeEntry?.occurrences.find((o) => o.page === pageNumber);
+    const repOwnId = unit.representativeEntry === null ? null : idOnThisPage(unit.representativeEntry);
+    const textureCandidates = repOwn === undefined ? [] : unit.memberEntries.filter((m) => {
+      const own = m.occurrences.find((o) => o.page === pageNumber);
+      if (m === unit.representativeEntry || own === undefined || own.blended !== true || own.index >= repOwn.index || (m.objId !== null && maskedObjIds.has(m.objId))) return false;
+      const shared = rectIntersection(own.bbox, repOwn.bbox);
+      return shared !== null && rectArea(shared) >= TEXTURE_UNDER_FIGURE_MIN_INSIDE * rectArea(own.bbox);
+    });
+    const repOpaque = textureCandidates.length > 0 && repOwnId !== null && repOwn?.blended !== true ? await probeOpaqueFraction(page, repOwnId) : null;
+    const texturesUnderFigure = repOpaque !== null && repOpaque < CUT_OUT_MAX_OPAQUE_FRACTION ? textureCandidates : [];
+    const beside = unit.memberEntries.filter((m) => isDecorationBesideRepresentative(m) || isEdgeStripOverRepresentative(m) || isTextBackdropBesideRepresentative(m) || texturesUnderFigure.includes(m));
     if (beside.length > 0) {
       const kept = unit.memberEntries.filter((m) => !beside.includes(m));
       const keptBoxes = kept.map((m) => m.occurrences.find((o) => o.page === pageNumber)?.bbox).filter((b): b is Rect => b !== undefined);
@@ -550,8 +654,10 @@ async function judgeUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state: A
     const drawingOnSheet = pathsOver.length >= DRAWING_ON_SHEET_MIN_PATHS && rectArea(unit.bbox) > 0 && pathsArea >= DRAWING_ON_SHEET_MIN_PATH_COVER * rectArea(unit.bbox);
     const textOnPaperCard = textIsOnPlainCard && !spreadHalf && !drawingOnSheet && photoLook !== null && photoLook.meanLuminance >= PAPER_CARD_MIN_MEAN_LUMINANCE;
     // A line drawing's region is the drawing's, whatever is left of the rasters it lies on (see `withLineDrawings`).
-    if (plannedUnit.reason === LINE_DRAWING_REASON || plannedUnit.reason === SLICED_PICTURE_REASON || plannedUnit.reason === CLIPPED_PIECES_REASON || plannedUnit.reason === GRID_PICTURE_REASON || plannedUnit.reason === ASLANT_HALF_REASON) unit = { ...unit, bbox: plannedUnit.bbox };
-    const decision = decideExtractionStrategy({
+    if (plannedUnit.reason === LINE_DRAWING_REASON || plannedUnit.reason === SLICED_PICTURE_REASON || plannedUnit.reason === CLIPPED_PIECES_REASON || plannedUnit.reason === GRID_PICTURE_REASON || plannedUnit.reason === ASLANT_HALF_REASON || plannedUnit.reason === PAINTED_ON_TILES_REASON || plannedUnit.reason === LAYERS_IN_ONE_WINDOW_REASON || plannedUnit.reason === SHEETS_SIDE_BY_SIDE_REASON) unit = { ...unit, bbox: plannedUnit.bbox };
+    // A picture painted in layers through one window is what the window shows: rendered, never one of its layers taken alone.
+    // So is one of several sheets laid side by side in one raster: the raster taken alone would be all of them.
+    const decision: StrategyDecision = plannedUnit.reason === LAYERS_IN_ONE_WINDOW_REASON || plannedUnit.reason === SHEETS_SIDE_BY_SIDE_REASON ? { strategy: 'region-render', reason: 'Z2-cluster-has-significant-members' } : decideExtractionStrategy({
       entry: rep,
       isMasked,
       clusterMemberCount: Math.max(1, compositionCount),
@@ -604,6 +710,7 @@ async function judgeUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state: A
     let drawnOnAskewCard = false;
     const paintedCard = rep === null || rep === undefined ? undefined : topOccurrenceOnPage(rep, pageNumber);
     const cardRect = decision.strategy === 'direct' && paintedCard !== undefined && paintedCard.blended !== true && (unit.classification === 'content' || unit.classification === 'undecided') ? askewRectangleOfPainting(paintedCard) : null;
+    const cutOut = async (): Promise<boolean> => repId !== null && repId !== undefined && isCutOutRaster(await probeOpaqueFraction(page, repId));
     if (cardRect !== null && paintedCard !== undefined && isCardOfRegion(cardRect, paintedCard.index, unit, pageNumber, pageBoxByPage.get(pageNumber), scope.inventory.images)) {
       const card = envelopeOf(cardRect);
       const centreOn = (b: Rect): boolean => (b.minX + b.maxX) / 2 >= card.minX && (b.minX + b.maxX) / 2 <= card.maxX && (b.minY + b.maxY) / 2 >= card.minY && (b.minY + b.maxY) / 2 <= card.maxY;
@@ -637,23 +744,31 @@ async function judgeUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state: A
       // Small rasters on the card: one or two pins hold it; more are markers the page sets on it (the places of a map).
       const smallOnCard = scope.inventory.images.filter((e) => e !== rep && e.masksImageObjId === undefined && e.occurrences.some((o) => o.page === pageNumber && o.index > paintedCard!.index && centreOn(o.bbox) && rectArea(o.bbox) < ASKEW_CARD_PIN_MAX_SHARE * rectArea(card))).length;
       const pinShare = smallOnCard <= ASKEW_CARD_MAX_PINS ? ASKEW_CARD_PIN_MAX_SHARE : 0;
-      const pictures = scope.inventory.images.filter(
+      const laidOn = (o: ImageOccurrence): boolean =>
+        o.page === pageNumber &&
+        o.index > paintedCard!.index &&
+        centreOn(o.bbox) &&
+        rectArea(o.bbox) < rectArea(card) &&
+        rectArea(o.bbox) >= pinShare * rectArea(card) &&
+        !(isStrip(o.bbox) && carriesWords(o.bbox)) &&
+        (within(o.bbox) || (o.blended !== true && rectArea(o.bbox) > ASKEW_CARD_FASTENER_MAX_SHARE * rectArea(card)));
+      const picturesOn = scope.inventory.images.filter(
         (e) =>
           e !== rep &&
           e.masksImageObjId === undefined &&
           scope.classifiedByEntry.get(e)?.reason !== FASTENER_REASON &&
-          e.occurrences.some(
-            (o) =>
-              o.page === pageNumber &&
-              o.index > paintedCard!.index &&
-              centreOn(o.bbox) &&
-              rectArea(o.bbox) < rectArea(card) &&
-              rectArea(o.bbox) >= pinShare * rectArea(card) &&
-              !(isStrip(o.bbox) && carriesWords(o.bbox)) &&
-              (within(o.bbox) || (o.blended !== true && rectArea(o.bbox) > ASKEW_CARD_FASTENER_MAX_SHARE * rectArea(card))),
-          ),
-      ).length;
-      drawnOnAskewCard = words >= ASKEW_CARD_MIN_WORDS_ON || (words > 0 && aslantOn) || paths >= ASKEW_CARD_MIN_PATHS_ON || pictures >= ASKEW_CARD_MIN_PICTURES_ON;
+          e.occurrences.some(laidOn),
+      );
+      const pictures = picturesOn.length;
+      const picturesShare = picturesOn.reduce((sum, e) => sum + rectArea(e.occurrences.find(laidOn)!.bbox), 0) / Math.max(rectArea(card), 1);
+      // On a thing cut out, the lines the page draws round it are not drawn on it, nor is a small piece the page lays on its edge (the head of
+      // its spear) set on it: only pictures covering a good part of it are (a portrait in a seal, the photos laid on a strip of paper).
+      const isCutOut = paths >= ASKEW_CARD_MIN_PATHS_ON || pictures >= ASKEW_CARD_MIN_PICTURES_ON ? await cutOut() : false;
+      drawnOnAskewCard =
+        words >= ASKEW_CARD_MIN_WORDS_ON ||
+        (words > 0 && aslantOn) ||
+        (paths >= ASKEW_CARD_MIN_PATHS_ON && !isCutOut) ||
+        (pictures >= ASKEW_CARD_MIN_PICTURES_ON && (!isCutOut || picturesShare >= ASKEW_CUT_OUT_MIN_PICTURES_SHARE));
     }
     // A sheet the page draws on (see `PAGE_DRAWING_MIN_PATHS`).
     // It is rendered over the box of the drawing: the sheet it is drawn on, without the page round it (the book's frame, its running head).
@@ -742,7 +857,7 @@ async function judgeUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state: A
  * text and markers, cropped margins).
  */
 async function renderUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state: Awaited<ReturnType<typeof judgeUnit>>) {
-  const { page, renderer, signal, pageNumber, diagnostics, hideBackgroundImages, textBlockBoxesByPage, opts, maskedObjIds, pageBoxByPage, targetLongEdgePx, maxLongEdgePx, pageRotationByPage, neighbourUnits, pageUnits, autoCropUniformMargins, brightenAutoCroppedImages } = scope;
+  const { page, renderer, signal, pageNumber, diagnostics, hideBackgroundImages, textBlockBoxesByPage, opts, maskedObjIds, pageBoxByPage, targetLongEdgePx, maxLongEdgePx, pageRotationByPage, neighbourUnits, pageUnits, autoCropUniformMargins, brightenAutoCroppedImages, idOnThisPage } = scope;
   const { objIdForExtraction, unit, effectiveTargetLongEdgePx, decision, repId, rep, placedRep, isCardOfText, paintedAt, compositionCount } = state;
     let extractResult = await extractDirect(
       page,
@@ -818,16 +933,33 @@ async function renderUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state: 
     // `askewCard.ts`): not the upright box around it, with wedges of the page at its corners. Only when the region is the card's (not a
     // picture of several cards, or a card with a column of text beside it).
     // The card is the layer of the unit painted last (a note over the paper under it): what a clip of four corners shows of it, or its raster's turned rectangle.
-    const askewLayers = extractResult.source !== 'region-render' || (unit.classification !== 'content' && unit.classification !== 'undecided') ? [] : [...new Set([rep, ...unit.memberEntries])].flatMap((m) => (m === null || m === undefined ? [] : m.occurrences.filter((o) => o.page === pageNumber && o.blended !== true)));
-    const askew = askewLayers
-      .sort((x, y) => y.index - x.index)
-      .map((o) => ({ rect: askewRectangleOfPainting(o), index: o.index }))
-      .find(({ rect, index }) => rect !== null && isCardOfRegion(rect, index, unit, pageNumber, pageBoxByPage.get(pageNumber), scope.inventory.images))?.rect;
+    const askewLayers = extractResult.source !== 'region-render' || (unit.classification !== 'content' && unit.classification !== 'undecided') ? [] : [...new Set([rep, ...unit.memberEntries])].flatMap((m) => (m === null || m === undefined ? [] : m.occurrences.filter((o) => o.page === pageNumber && o.blended !== true).map((o) => ({ o, entry: m }))));
+    const askewCard = askewLayers
+      .sort((x, y) => y.o.index - x.o.index)
+      .map(({ o, entry }) => ({ rect: askewRectangleOfPainting(o), index: o.index, o, entry }))
+      .find(({ rect, index }) => rect !== null && isCardOfRegion(rect, index, unit, pageNumber, pageBoxByPage.get(pageNumber), scope.inventory.images) && (Math.abs((rect.rotationRad * 180) / Math.PI) <= ASKEW_CARD_STEEP_TILT_DEG || !(textBlockBoxesByPage.get(pageNumber) ?? []).some((b) => rectIntersection(b, envelopeOf(rect)) !== null)));
+    // One of several sheets in one raster is its own turned rectangle (see `sheetsSideBySide.ts`), not the raster's.
+    const askew = unit.sheetMatrix !== undefined ? askewRectangleOf(unit.sheetMatrix) : askewCard?.rect;
     // The turn the straightened render took off (degrees counterclockwise): the page's text on the card is turned with it.
     let askewTiltDeg = 0;
     if (askew !== undefined && askew !== null) {
       extractResult = { ...extractResult, image: await renderRotatedRegion(page, askew, renderer, { targetLongEdgePx: effectiveTargetLongEdgePx, signal }) };
       askewTiltDeg = (askew.rotationRad * 180) / Math.PI;
+      // A card of its own shape (a torn scrap of paper, transparent round its torn edges in its raster) is taken without what shows beyond
+      // it in the render (the corners of the pictures under it, its shadow, the page's paper), when the page's text on the region is the
+      // card's: nearly all of it lies on the card's own pixels (a label set beyond them would be lost). So too a card the page shows through a
+      // clip wider than its paper (a cutting from a paper, its frame taking in the page's text and folder round it).
+      const cardCtm = askewCard === undefined ? undefined : rasterMatrixOfPainting(askewCard.o);
+      const cardId = askewCard !== undefined ? idOnThisPage(askewCard.entry) : null;
+      const cardRaster = cardCtm !== undefined && cardId !== null ? await probeRawImage(page, cardId) : null;
+      if (cardRaster !== null && cardCtm !== undefined && computeOpaqueFraction(cardRaster) <= 1 - CARD_SHAPE_MIN_TRANSPARENT_SHARE) {
+        const shows = rasterShowsAt(cardRaster, cardCtm);
+        const words = (opts.wordBoxesByPage?.get(pageNumber) ?? []).filter((w) => w.minX >= unit.bbox.minX && w.maxX <= unit.bbox.maxX && w.minY >= unit.bbox.minY && w.maxY <= unit.bbox.maxY);
+        const charsOf = (w: (typeof words)[number]): number => (w as { chars?: number }).chars ?? 1;
+        const all = words.reduce((sum, w) => sum + charsOf(w), 0);
+        const off = words.filter((w) => !shows((w.minX + w.maxX) / 2, (w.minY + w.maxY) / 2)).reduce((sum, w) => sum + charsOf(w), 0);
+        if (all > 0 && off <= CARD_SHAPE_MAX_TEXT_OFF_SHARE * all) extractResult = { ...extractResult, image: clearBeyondCard(extractResult.image, askew, cardRaster, cardCtm).image };
+      }
     }
 
     // Cropping the empty margin —
@@ -908,7 +1040,7 @@ async function renderUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state: 
  * that later decide whether it is offered.
  */
 async function measureUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state: Awaited<ReturnType<typeof renderUnit>>) {
-  const { hideBackgroundImages, textBlockBoxesByPage, pageNumber, neighbourUnits, page, maskedObjIds, opts } = scope;
+  const { hideBackgroundImages, textBlockBoxesByPage, pageNumber, neighbourUnits, page, maskedObjIds, opts, pageBoxByPage } = scope;
   const { image, unit, wholeResource, repId, extractResult, paintedAt, compositionCount, rep, placedRep, isPhotoUnderText, isLargePanel, drawnOnPanel } = state;
     // [memory budget] hash + encode IMMEDIATELY; `extractResult.image`
     // (raw RGBA, up to 48MB for 4000x3000) is NOT kept around further —
@@ -939,10 +1071,19 @@ async function measureUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state:
     let paperUnderPicture = false;
     if (hideBackgroundImages && unit.reason !== FULL_PAGE_DOCUMENT_REASON && repId !== null && extractResult.source !== 'region-render' && textCoverage(unit.bbox, textBlockBoxesByPage.get(pageNumber)) < FLUSH_CARD_MIN_TEXT_COVERAGE) {
       const ownArea = rectArea(unit.bbox);
-      // The pictures painted over it together (a drawing in several pieces covers the sheet as one picture does).
-      const coveredByPictures = neighbourUnits
-        .filter((other) => other !== plannedUnit && other.representativeEntry !== null && (other.classification === 'content' || other.classification === 'undecided') && paintedAt(other) > paintedAt(plannedUnit))
-        .reduce((sum, other) => sum + rectArea(rectIntersection(unit.bbox, other.bbox) ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 }), 0);
+      // The pictures painted over it together (a drawing in several pieces covers the sheet as one picture does). Not a layer mostly transparent
+      // (a frame with the labels of a pale map laid over it): it covers nothing of what lies under it.
+      let coveredByPictures = 0;
+      for (const other of neighbourUnits) {
+        if (other === plannedUnit || other.representativeEntry === null || (other.classification !== 'content' && other.classification !== 'undecided') || paintedAt(other) <= paintedAt(plannedUnit)) continue;
+        const over = rectArea(rectIntersection(unit.bbox, other.bbox) ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 });
+        if (over <= 0) continue;
+        // Only a layer over all of the sheet (a frame of a map's labels is laid over the whole map); none measured (0) is not known to be one.
+        const otherId = over >= PAPER_COVER_LAYER_MIN_SHARE * rectArea(unit.bbox) ? scope.idOnThisPage(other.representativeEntry) : null;
+        const opaque = otherId !== null ? await probeOpaqueFraction(page, otherId) : null;
+        if (opaque !== null && opaque > 0 && opaque < PAPER_COVER_MIN_OPAQUE_FRACTION) continue;
+        coveredByPictures += over;
+      }
       const picturePaintedOver = ownArea > 0 && coveredByPictures / ownArea >= PAPER_UNDER_PICTURE_MIN_COVER;
       if (picturePaintedOver) {
         const sheetLook = await probeRawLook(page, repId);
@@ -1003,9 +1144,23 @@ async function measureUnit(scope: UnitScope, plannedUnit: ExtractionUnit, state:
     const isCutOutByOutline = unit.representativeEntry?.occurrences.find((o) => o.page === pageNumber)?.clip?.paths.some((path) => path.some((polygon) => polygon.length / 2 > CUT_OUT_OUTLINE_MIN_POINTS)) === true;
     const centerCoverage = textCoverage(shrinkToCenter(unit.bbox), textBlockBoxesByPage.get(pageNumber));
     // Text over most of a render and over most of its middle (a newspaper, a page of a document) is what the render shows, whatever the look of the raster under it.
-    const textFillsBox = extractResult.source === 'region-render' && unit.representativeEntry !== null && !isCutOutByOutline && panelCoverage >= TEXT_FILLS_BOX_MIN_COVERAGE && centerCoverage >= TEXT_FILLS_BOX_MIN_COVERAGE;
-    // Nor is such a half a panel of text, nor a picture the page labels (see `labelledPicture`).
-    if (unit.representativeEntry !== null && repId !== null && extractResult.source === 'region-render' && panelCoverage >= TEXT_PANEL_STYLE_MIN_COVERAGE && !labelledHalf && !state.labelledPicture) {
+    const textFillsBox = extractResult.source === 'region-render' && unit.representativeEntry !== null && !isCutOutByOutline && unit.reason !== LAYERS_IN_ONE_WINDOW_REASON && panelCoverage >= TEXT_FILLS_BOX_MIN_COVERAGE && centerCoverage >= TEXT_FILLS_BOX_MIN_COVERAGE;
+    // Nor is such a half a panel of text, nor a picture the page labels (see `labelledPicture`), nor a map drawn over a ground as large as the page
+    // (see `groundOfMap`, its many rasters taken together: the same map printed again on the facing page is no card of the layout).
+    // Nor a picture painted in layers through one window (a map whose labels are the page's text, see `layersInOneWindow.ts`).
+    const pageOfMap =
+      unit.reason === LAYERS_IN_ONE_WINDOW_REASON ||
+      (unit.reason === LINE_DRAWING_REASON && unit.memberEntries.length >= MAP_MIN_DRAWINGS && pageBoxByPage.get(pageNumber) !== undefined && rectArea(unit.bbox) >= MAP_GROUND_MIN_SHARE * rectArea(pageBoxByPage.get(pageNumber)!));
+    // Nor a drawing of lines over a ground with a few words of the page in a corner, none on its middle, that no other picture of the page lies on
+    // (a blueprint, see `isDrawingOverGround`): the ground is printed again under the drawing of the next page, the drawing is not.
+    const pageArea = pageBoxByPage.get(pageNumber) === undefined ? 0 : rectArea(pageBoxByPage.get(pageNumber)!);
+    const overlapped = neighbourUnits.some((other) => {
+      if (other === plannedUnit || other.page !== pageNumber || rectArea(other.bbox) < DRAWING_OVER_GROUND_OTHER_MIN_PAGE_SHARE * pageArea) return false;
+      const over = rectIntersection(other.bbox, unit.bbox);
+      return over !== null && rectArea(over) >= DRAWING_OVER_GROUND_MAX_OTHER_OVERLAP * Math.min(rectArea(other.bbox), rectArea(unit.bbox));
+    });
+    const drawingOverGround = isDrawingOverGround(unit.reason, panelCoverage, centerCoverage, overlapped);
+    if (unit.representativeEntry !== null && repId !== null && extractResult.source === 'region-render' && panelCoverage >= TEXT_PANEL_STYLE_MIN_COVERAGE && !labelledHalf && !state.labelledPicture && !pageOfMap && !drawingOverGround) {
       const panelLook = await probeRawLook(page, repId);
       textPanelCandidate = isTextPanel(extractResult.source, panelCoverage) && panelLook !== null && panelLook.luminanceStdDev <= TEXT_PANEL_MAX_RAW_STDDEV && panelLook.meanSaturation <= TEXT_PANEL_MAX_RAW_SATURATION;
       if (panelLook !== null && panelLook.luminanceStdDev <= TEXT_PANEL_TINTED_MAX_RAW_STDDEV && panelLook.meanSaturation <= TEXT_PANEL_TINTED_MAX_RAW_SATURATION) {
@@ -1036,7 +1191,12 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
     scope.lastPanelImage = isLargePanel && drawnOnPanel ? image : null;
 
     const pageBoxOfUnit = pageBoxByPage.get(pageNumber);
-    const entryForFinalize = unit.representativeEntry ?? syntheticVectorOnlyEntry(pageNumber, unit.bbox, unit.reason === VECTOR_FIGURE_REASON && pageBoxOfUnit !== undefined && rectArea(pageBoxOfUnit) > 0 ? rectArea(unit.bbox) / rectArea(pageBoxOfUnit) : 1);
+    // One of several sheets in one raster is a picture of its own, at its own place: not the raster again (which would make the sheets one).
+    const ownShare = pageBoxOfUnit !== undefined && rectArea(pageBoxOfUnit) > 0 ? rectArea(unit.bbox) / rectArea(pageBoxOfUnit) : 1;
+    const entryForFinalize =
+      unit.sheetMatrix !== undefined
+        ? syntheticVectorOnlyEntry(pageNumber, unit.bbox, ownShare)
+        : (unit.representativeEntry ?? syntheticVectorOnlyEntry(pageNumber, unit.bbox, unit.reason === VECTOR_FIGURE_REASON ? ownShare : 1));
     // A purely vector region forced to 'content' (line
     // above) is a deliberate, confident decision (a successful render
     // of a vector-drawn map) — it gets high confidence, NOT the lower
@@ -1055,12 +1215,33 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
         const shared = rectIntersection(other.bbox, unit.bbox);
         return shared !== null && rectArea(shared) >= SAME_FOOTPRINT_MIN_SHARE * rectArea(other.bbox);
       });
+    // A layer over the whole of the picture that hides next to nothing of it (blended into it, or nearly all transparent: the frame of a map's
+    // card with the shading over it) is no card on it (see `PAPER_COVER_MIN_OPAQUE_FRACTION`).
+    const layersOverWhole = new Set<ExtractionUnit>();
+    // Only for a picture the classifier took for a card of text (the page's words cover its middle): a layer of a picture's own copies
+    // blended over it (a page's art painted twice) leaves it a backdrop.
+    if (hideBackgroundImages && extractResult.source === 'region-render' && unit.reason === HIGH_TEXT_COVERAGE_REASON) {
+      for (const other of neighbourUnits) {
+        if (other === plannedUnit || other.representativeEntry === null || paintedAt(other) <= paintedAt(plannedUnit)) continue;
+        const shared = rectIntersection(other.bbox, unit.bbox);
+        if (shared === null || rectArea(shared) < SAME_FOOTPRINT_MIN_SHARE * rectArea(unit.bbox)) continue;
+        if (isBlendedOnPage(other.representativeEntry)) {
+          layersOverWhole.add(other);
+          continue;
+        }
+        const otherId = scope.idOnThisPage(other.representativeEntry);
+        const opaque = otherId !== null ? await probeOpaqueFraction(page, otherId) : null;
+        if (opaque !== null && opaque > 0 && opaque < PAPER_COVER_MIN_OPAQUE_FRACTION) layersOverWhole.add(other);
+      }
+    }
     // Not a picture the page labels, taken as the page shows it: the patches laid under its labels are the map's own (see `isLabelledPicture`).
+    // Nor a picture painted in layers through one window: what lies over it within the window is of it (see `layersInOneWindow.ts`).
     const backdropOfCards =
       hideBackgroundImages &&
       extractResult.source === 'region-render' &&
       !labelledRender &&
       unit.reason !== LINE_DRAWING_REASON &&
+      plannedUnit.reason !== LAYERS_IN_ONE_WINDOW_REASON &&
       unit.classification !== 'decoration' &&
       unit.classification !== 'mask' &&
       isBackdropOfCardsAbove(
@@ -1068,7 +1249,7 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
         // The page's paper laid over the whole of the picture (a translucent panel, a vignette cut out around it and looked at once more at the
         // page's edge) is the page's texture, no card on it.
         neighbourUnits
-          .filter((other) => other !== plannedUnit && other.representativeEntry !== null && (other.classification === 'content' || other.classification === 'undecided') && paintedAt(other) > paintedAt(plannedUnit))
+          .filter((other) => other !== plannedUnit && other.representativeEntry !== null && (other.classification === 'content' || other.classification === 'undecided') && paintedAt(other) > paintedAt(plannedUnit) && !layersOverWhole.has(other))
           .filter((other) => {
             if (other.reason !== LARGE_TRANSLUCENT_PANEL_REASON && other.reason !== EDGE_FIGURE_REASON) return true;
             const shared = rectIntersection(other.bbox, unit.bbox);
@@ -1119,11 +1300,29 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
         paperPieces = weight > 0 && weighted / weight >= PAPER_PIECE_MIN_MEAN_LUMINANCE;
       }
     }
-    const hiddenByPixels = paperPieces || paperOverPicture || tossedProp || textBoxFrame || blankSheet || panelBackdrop || paperUnderPicture || pageBackground || sparseLargeCutout || darkLargeCutout || textCard || flushCard || documentPage || backdropOfCards || (unit.reason === VECTOR_FIGURE_REASON && unit.representativeEntry === null && whiteOpaqueShare !== undefined && whiteOpaqueShare >= FIGURE_MAX_WHITE_SHARE);
+    // A strip of the faded figure down the page's side, stored as a raster of its own: the page's design (see `isFadedFigureStrip`).
+    const fadedStrip =
+      hideBackgroundImages &&
+      pageBoxOfUnit !== undefined &&
+      (unit.bbox.minX <= pageBoxOfUnit.minX + 2 || unit.bbox.maxX >= pageBoxOfUnit.maxX - 2) &&
+      unit.bbox.maxX - unit.bbox.minX <= FADED_MAX_WIDTH_SHARE * (pageBoxOfUnit.maxX - pageBoxOfUnit.minX) &&
+      unit.bbox.maxY - unit.bbox.minY >= FADED_STRIP_MIN_ASPECT * (unit.bbox.maxX - unit.bbox.minX) &&
+      isFadedFigureStrip(image);
+    const hiddenByPixels = fadedStrip || paperPieces || paperOverPicture || tossedProp || textBoxFrame || blankSheet || panelBackdrop || paperUnderPicture || pageBackground || sparseLargeCutout || darkLargeCutout || textCard || flushCard || documentPage || backdropOfCards || (unit.reason === VECTOR_FIGURE_REASON && unit.representativeEntry === null && whiteOpaqueShare !== undefined && whiteOpaqueShare >= FIGURE_MAX_WHITE_SHARE);
     // Not read for a drawing in lines (a floor plan on squared paper reads as the rules of a table): the page's words were judged over it already (see `LINE_DRAWING_MAX_WORD_COVERAGE`).
     // Nor for a render of a sheet the page draws a picture on in paths (see `DRAWING_ON_SHEET_MIN_PATHS`), for the same reason.
-    const rasterMeasure = hideBackgroundImages && !hiddenByPixels && unit.classification !== 'decoration' && unit.classification !== 'mask' && unit.reason !== LINE_DRAWING_REASON && !(drawingOnSheet && extractResult.source === 'region-render') ? measureRasterText(image) : null;
-    const rasterForm = rasterMeasure !== null && readsAsDocument(rasterMeasure, image);
+    // Nor for a picture laid together from the page's tiles and painted densely (a figure): the render read here holds the page's text round it,
+    // the picture offered does not. (The frame of a table drawn in the tiles, mostly paper, is still read: the text is what it holds.)
+    const denseOnTiles = plannedUnit.reason === PAINTED_ON_TILES_REASON && (plannedUnit.paintShare ?? 0) >= PAINTED_DENSE_MIN_SHARE;
+    const rasterMeasure = hideBackgroundImages && !hiddenByPixels && unit.classification !== 'decoration' && unit.classification !== 'mask' && unit.reason !== LINE_DRAWING_REASON && !denseOnTiles && !(drawingOnSheet && extractResult.source === 'region-render') ? measureRasterText(image) : null;
+    // A sheet the page draws on in paths, rendered, is read by its own raster instead: a form printed in it (a character sheet laid askew, the
+    // page's lines its boxes) reads as a document there, and the paths are not in it.
+    const sheetRaw =
+      rasterMeasure === null && hideBackgroundImages && !hiddenByPixels && unit.classification !== 'decoration' && unit.classification !== 'mask' && unit.reason !== LINE_DRAWING_REASON && drawingOnSheet && extractResult.source === 'region-render' && compositionCount === 1 && repId !== null
+        ? await probeRawImage(page, repId)
+        : null;
+    const sheetMeasure = sheetRaw === null ? null : measureRasterText(sheetRaw);
+    const rasterForm = (rasterMeasure !== null && readsAsDocument(rasterMeasure, image)) || (sheetRaw !== null && sheetMeasure !== null && readsAsDocument(sheetMeasure, sheetRaw));
     // A splatter of blood or paint laid on the page is the page's decoration, not a picture.
     // A splatter painted with a blend mode is rendered on the page's tinted paper, where its ink is not on white: its own raster shows it on white.
     let splatterOnTint = false;
@@ -1242,11 +1441,35 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
         traced.push('placed-document-turn');
       }
     }
+    // A picture painted with a quarter turn where the page is laid on its side (its caption and the text round it set sideways, a handout turned
+    // to fit the page, see `sidewaysPageAngle`): turned so that it reads as that text does. Most pictures painted turned stand upright among text that runs across the
+    // page (see `standUpSidewaysDocument`); this one lies as the page round it does. Only a picture taken from its own raster: not a raster over
+    // the page, nor one that holds text, nor a render of the page's region (the pictures and sheets in them are cut out of them as the page
+    // shows them, below; a card of text is turned by its own text, above).
+    const overPage = placedRep !== undefined && pageBoxOfUnit !== undefined && rectArea(placedRep) >= PAGE_RASTER_MIN_PAGE_SHARE * rectArea(pageBoxOfUnit);
+    if (!turnedByItsText && !holdsText && !overPage && extractResult.source !== 'region-render' && !traced.includes('placed-document-turn') && (placedTurns === 1 || placedTurns === 3)) {
+      const angle = sidewaysPageAngle(unit.bbox, wordsOfPage);
+      const turned = angle !== null ? turnUpright(cardImage ?? image, angle) : null;
+      if (turned !== null) {
+        cardImage = turned;
+        traced.push('sideways-page-turn');
+      }
+    }
+    // A picture the page prints upside down, the page's text on it running the other way up too (the top half of a card folded into a tent, a
+    // portrait under the banner of its name): turned the right way up, as that text reads (see `upsideDownAngle`).
+    if (!turnedByItsText && !holdsText && !overPage && !traced.includes('placed-document-turn') && !traced.includes('sideways-page-turn')) {
+      const angle = upsideDownAngle(unit.bbox, wordsOfPage);
+      const turned = angle !== null ? turnUpright(cardImage ?? image, angle) : null;
+      if (turned !== null) {
+        cardImage = turned;
+        traced.push('upside-down-turn');
+      }
+    }
     // Pictures painted into the page's own raster (a map or photographs on the paper of the book, with its frame): each is cut out and
     // offered by itself, and the raster, which is the page's ground, is not offered (see `picturesOnGround.ts`). Only for a raster that
     // covers the page and is taken as the PDF stores it, upright and whole; not for a page offered whole because the caller asked for that
     // (`treatFullBleedAsContent`, with its own optional crop). Found once, here, so that the raster is not turned before it is cut.
-    const coversPage = placedRep !== undefined && pageBoxOfUnit !== undefined && rectArea(placedRep) >= PAGE_RASTER_MIN_PAGE_SHARE * rectArea(pageBoxOfUnit);
+    const coversPage = overPage;
     let groundPictures: GroundPictures | null | undefined;
     const picturesOnGround = (): GroundPictures | null => {
       if (groundPictures === undefined) {
@@ -1270,9 +1493,25 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
         // Failing those, a single sheet laid upright on the paper (a handout in the book's frame, see `singleCardOnGround.ts`): its writing is
         // the sheet's, not the page's text drawn as a picture.
         const sheet = candidate && solid === null && cards === null ? findSingleCardOnGround(image) : null;
-        const drawn = candidate && solid === null && cards === null && sheet === null ? findDrawingsOnGround(image) : null;
+        // A photo print with a white border laid askew on the page (on felt, on paper; see `printOnGround.ts`): cut as a card is, straight.
+        const print = candidate && solid === null && cards === null && sheet === null ? findPrintOnGround(image) : null;
+        // The top sheet of a stack whose print is drawn into the raster, turned as its lines are (see `findTopSheetByItsLines`).
+        const top = candidate && solid === null && cards === null && sheet === null && print === null ? findTopSheetByItsLines(image) : null;
+        const drawn = candidate && solid === null && cards === null && sheet === null && print === null && top === null ? findDrawingsOnGround(image) : null;
         groundPictures =
-          solid !== null ? { rects: solid, drawings: false } : cards !== null ? { rects: cards.map(envelopeOfCard), drawings: false, cards } : drawn !== null ? { rects: drawn, drawings: true } : sheet !== null ? { rects: [sheet], drawings: false } : null;
+          solid !== null
+            ? { rects: solid, drawings: false }
+            : cards !== null
+              ? { rects: cards.map(envelopeOfCard), drawings: false, cards }
+              : print !== null
+                ? { rects: [envelopeOfCard(print)], drawings: false, cards: [print] }
+                : top !== null
+                  ? { rects: [envelopeOfCard(top)], drawings: false, cards: [top] }
+                  : drawn !== null
+                    ? { rects: drawn, drawings: true }
+                    : sheet !== null
+                      ? { rects: [sheet], drawings: false, sheet: true }
+                      : null;
       }
       return groundPictures;
     };
@@ -1323,9 +1562,38 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
       cardImage = unwrapped;
       traced.push('dark-surround-trim');
     }
+    // An opening picture over the black band of the chapter's title is offered without the band (see `withoutTitleBandAtFoot`).
+    if (cardImage === null && unit.bbox.maxY > unit.bbox.minY) {
+      const sy = image.height / (unit.bbox.maxY - unit.bbox.minY);
+      for (const title of headingBlockBoxesByPage.get(pageNumber) ?? []) {
+        if (title.minX < unit.bbox.minX || title.maxX > unit.bbox.maxX || title.minY < unit.bbox.minY || title.maxY > unit.bbox.maxY) continue;
+        const cut = withoutTitleBandAtFoot(image, (unit.bbox.maxY - title.maxY) * sy, (unit.bbox.maxY - title.minY) * sy);
+        if (cut !== null) {
+          cardImage = cut;
+          traced.push('title-band-trim');
+          break;
+        }
+      }
+    }
     if (pictureOnCanvas) traced.push('picture-on-canvas');
+    // A photo print whose blank part another picture laid over it covers (two prints, one over the white lower half of the other): offered
+    // without that part, which the page does not show (see `withoutBlankUnderCover`).
+    if (hideBackgroundImages && extractResult.source !== 'region-render' && placedRep !== undefined && (unit.classification === 'content' || unit.classification === 'undecided')) {
+      const covers = neighbourUnits
+        .filter((other) => other !== plannedUnit && other.representativeEntry !== null && (other.classification === 'content' || other.classification === 'undecided') && paintedAt(other) > paintedAt(plannedUnit))
+        .map((other) => other.bbox);
+      const trimmed = covers.length > 0 ? withoutBlankUnderCover(cardImage ?? image, placedRep, covers) : null;
+      if (trimmed !== null) {
+        cardImage = trimmed;
+        traced.push('blank-under-cover');
+      }
+    }
+    // A picture rendered with several pieces in it lies where all of them do (see `placementOnPage`); a raster taken by itself keeps its entry's placement.
+    // So does a picture painted in layers, shown whole through its window, even when one layer alone is of consequence (see `layersInOneWindow.ts`).
+    const placement = (compositionCount > 1 || plannedUnit.reason === LAYERS_IN_ONE_WINDOW_REASON) && cardSource === 'region-render' ? placementOnPage(entryForFinalize, pageNumber, unit.bbox) : undefined;
     const result: PreparedEntryForFinalize<EncodedImage> = {
       entry: entryForFinalize,
+      ...(placement ? { placement } : {}),
       // A grid of small rasters that renders with the page's text is the boxes of a form (a character sheet), not a picture stored in tiles.
       classification: hiddenByPixels || rasterForm || inkSplatter || boxTrack || headingBanner || writtenPaper || documentUnderPicture || (holdsText && unit.reason === GRID_PICTURE_REASON) ? 'decoration' : unit.representativeEntry || unit.reason === VECTOR_FIGURE_REASON ? unit.classification : 'content',
       confidence,
@@ -1380,34 +1648,47 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
     }
     if (rasterForm) formPages.add(unit.page);
     else if (rasterMeasure !== null && !inkSplatter && !boxTrack && isPartOfSheet(rasterMeasure)) possibleSheetParts.push({ item: result, page: unit.page });
-    // A photograph laid on a page of documents in one raster: the raster goes with the boxes of text, the photograph, cut out of it, is offered
-    // by itself. Only for a raster taken as the PDF stores it, upright and whole (a render's text is the page's own, and a turned or cropped raster
-    // no longer maps onto its place on the page).
+    // A photograph laid on a page of documents in one raster: the raster stays as it is (the documents, the photograph among them), and the
+    // photograph, cut out of it, is offered beside it by itself. Only for a raster taken as the PDF stores it, upright and whole (a render's text
+    // is the page's own, and a turned or cropped raster no longer maps onto its place on the page).
     if (rasterMeasure !== null && !cardImage && extractResult.source !== 'region-render' && placedRep && placementOfRep === undefined && image === extractResult.image) {
       const photo = findPhotoInDocument(image);
       if (photo !== null) {
-        result.classification = 'decoration';
-        result.holdsText = true;
-        const cut = cropDecodedImage(image, photo);
         const pw = placedRep.maxX - placedRep.minX;
         const ph = placedRep.maxY - placedRep.minY;
-        const cutBox: Rect = {
-          minX: placedRep.minX + (photo.x / image.width) * pw,
-          maxX: placedRep.minX + ((photo.x + photo.width) / image.width) * pw,
-          maxY: placedRep.maxY - (photo.y / image.height) * ph,
-          minY: placedRep.maxY - ((photo.y + photo.height) / image.height) * ph,
-        };
         const pageArea = pageBoxOfUnit !== undefined ? rectArea(pageBoxOfUnit) : 0;
-        photoCuts.push({
-          entry: syntheticVectorOnlyEntry(pageNumber, cutBox, pageArea > 0 ? rectArea(cutBox) / pageArea : 0),
-          classification: 'undecided',
-          confidence: confidenceForReason('Z1-no-strong-signal'),
-          extractSource: extractResult.source,
-          contentHash: await computeContentHash(cut),
-          width: cut.width,
-          height: cut.height,
-          payload: await encoder.encode(cut, { format: opts.outputFormat, quality: opts.outputQuality }),
-        });
+        // A part of the raster offered by itself, placed on the page where it lies in the raster (`x`, `y`, `width`, `height` in its pixels).
+        const offerCut = async (cut: DecodedImage, x: number, y: number, width: number, height: number): Promise<void> => {
+          const cutBox: Rect = {
+            minX: placedRep.minX + (x / image.width) * pw,
+            maxX: placedRep.minX + ((x + width) / image.width) * pw,
+            maxY: placedRep.maxY - (y / image.height) * ph,
+            minY: placedRep.maxY - ((y + height) / image.height) * ph,
+          };
+          photoCuts.push({
+            entry: syntheticVectorOnlyEntry(pageNumber, cutBox, pageArea > 0 ? rectArea(cutBox) / pageArea : 0),
+            classification: 'undecided',
+            confidence: confidenceForReason('Z1-no-strong-signal'),
+            extractSource: extractResult.source,
+            contentHash: await computeContentHash(cut),
+            width: cut.width,
+            height: cut.height,
+            payload: await encoder.encode(cut, { format: opts.outputFormat, quality: opts.outputQuality }),
+          });
+        };
+        // A photograph laid askew is cut along its own sides and stood upright (without the corners of what lies round it, a strip of tape over one).
+        await offerCut(photo.quad !== undefined ? takeCard(image, photo.quad) : cropDecodedImage(image, photo), photo.x, photo.y, photo.width, photo.height);
+        // The sheet of print the photograph lies on, found by the turn of its lines, is offered by itself too, stood upright; the raster of
+        // both is then only what they lie on. Without such a sheet (a map with a photograph pinned on it) the raster stays offered whole.
+        const cover = photo.quad ?? { corners: [{ x: photo.x, y: photo.y }, { x: photo.x + photo.width, y: photo.y }, { x: photo.x + photo.width, y: photo.y + photo.height }, { x: photo.x, y: photo.y + photo.height }] };
+        const sheet = findTopSheetByItsLines(image, cover);
+        if (sheet !== null) {
+          const xs = sheet.corners.map((c) => c.x);
+          const ys = sheet.corners.map((c) => c.y);
+          await offerCut(takeCard(image, sheet), Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+          result.classification = 'decoration';
+          result.holdsText = true;
+        }
       }
     }
     // The pictures on the page's ground found above, cut out (unless the raster was taken otherwise since). A raster the page's
@@ -1432,13 +1713,40 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
         const sy = image.height / raw.height;
         sheetUnderRender = { rects: [{ x: Math.round(sheet.x * sx), y: Math.round(sheet.y * sy), width: Math.round(sheet.width * sx), height: Math.round(sheet.height * sy) }], drawings: false };
       }
+      // Failing that, the top sheet of a stack whose text the page sets at the sheet's turn (see `findSheetAroundPrint`): the turn is the
+      // text's, the print is where its words lie, the sheet's edges are looked for in the raster round them.
+      if (raw !== null && sheetUnderRender === null) {
+        const turned = (scope.opts.wordBoxesByPage?.get(pageNumber) ?? []).filter((w) => {
+          const angle = (w as { angle?: number }).angle;
+          return angle !== undefined && Math.abs(angle) >= STACK_TEXT_MIN_TURN_DEG && Math.abs(angle) <= STACK_TEXT_MAX_TURN_DEG;
+        });
+        const angles = turned.map((w) => (w as { angle?: number }).angle!).sort((a, b) => a - b);
+        const angle = angles[angles.length >> 1];
+        const print = angle === undefined ? [] : turned.filter((w) => Math.abs((w as { angle?: number }).angle! - angle) <= STACK_TEXT_SAME_TURN_DEG);
+        if (angle !== undefined && print.length >= STACK_TEXT_MIN_WORDS) {
+          const px = raw.width / (placedRep.maxX - placedRep.minX);
+          const py = raw.height / (placedRep.maxY - placedRep.minY);
+          const boxes = print.map((w) => ({ x0: (w.minX - placedRep.minX) * px, x1: (w.maxX - placedRep.minX) * px, y0: (placedRep.maxY - w.maxY) * py, y1: (placedRep.maxY - w.minY) * py }));
+          // The page turns its text counterclockwise with y up; the raster's pixels run with y down.
+          const top = findSheetAroundPrint(raw, -angle, boxes);
+          if (top !== null) {
+            const sx = image.width / raw.width;
+            const sy = image.height / raw.height;
+            const card: CardQuad = { corners: top.corners.map((c) => ({ x: c.x * sx, y: c.y * sy })) as CardQuad['corners'] };
+            const e = envelopeOfCard(card);
+            sheetUnderRender = { rects: [{ x: Math.max(0, Math.round(e.x)), y: Math.max(0, Math.round(e.y)), width: Math.round(e.width), height: Math.round(e.height) }], drawings: false, cards: [card] };
+          }
+        }
+      }
     }
-    const found = placedRep && (offeredRaster || rasterUnderText) ? (!cardImage ? picturesOnGround() : rasterUnderText ? (cardsUnderRender() ?? sheetUnderRender) : null) : null;
+    // The page's own paper hidden as its background (see `FULL_PAGE_DOCUMENT_REASON`) with photographs painted into it: they are cut out too.
+    const groundOfPage = pageBackground && result.holdsText !== true && !cardImage;
+    const found = placedRep && (offeredRaster || rasterUnderText || groundOfPage) ? (!cardImage ? picturesOnGround() : rasterUnderText ? (cardsUnderRender() ?? sheetUnderRender) : null) : null;
     if (placedRep && found !== null) {
       const pw = placedRep.maxX - placedRep.minX;
       const ph = placedRep.maxY - placedRep.minY;
       const pageArea = pageBoxOfUnit !== undefined ? rectArea(pageBoxOfUnit) : 0;
-      const cuts: { box: Rect; image: DecodedImage; turned: boolean }[] = [];
+      const cuts: { box: Rect; image: DecodedImage; turned: boolean; rendered: boolean }[] = [];
       for (const [n, picture] of found.rects.entries()) {
         const box: Rect = {
           minX: placedRep.minX + (picture.x / image.width) * pw,
@@ -1446,7 +1754,8 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
           maxY: placedRep.maxY - (picture.y / image.height) * ph,
           minY: placedRep.maxY - ((picture.y + picture.height) / image.height) * ph,
         };
-        const rendered = rasterUnderText ? await renderer.renderRegion(page, box, { targetLongEdgePx: effectiveTargetLongEdgePx, signal }) : null;
+        const render = rasterUnderText || found.sheet === true ? await renderer.renderRegion(page, box, { targetLongEdgePx: effectiveTargetLongEdgePx, signal }) : null;
+        const rendered = render !== null && (rasterUnderText || differingShare(render, cropDecodedImage(image, picture)) >= SHEET_WRITTEN_MIN_SHARE) ? render : null;
         // A card is cut along its own four sides and made upright (in the render, its corners where they fall in the render's box).
         const card = found.cards?.[n];
         const taken =
@@ -1459,12 +1768,12 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
               : takeCard(image, card)
             : (rendered ?? cropDecodedImage(image, picture));
         const stoodUp = standUpLettering(taken);
-        cuts.push({ box, image: stoodUp ?? taken, turned: stoodUp !== null });
+        cuts.push({ box, image: stoodUp ?? taken, turned: stoodUp !== null, rendered: rendered !== null });
       }
       // What is drawn on a page and reads as written text (a letter drawn into the page's image) is the page's text, not a drawing.
       if (!(found.drawings && cuts.some((cut) => looksLikeWrittenImage(cut.image)))) {
         if (offeredRaster) result.classification = 'decoration';
-        for (const { box, image: cut, turned } of cuts) {
+        for (const { box, image: cut, turned, rendered } of cuts) {
           const cutHash = await computeContentHash(cut);
           ruleTrace.hook?.(found.cards !== undefined ? 'card-on-ground' : found.drawings ? 'drawing-in-frame' : 'picture-on-ground', pageNumber, cutHash);
           if (turned) ruleTrace.hook?.('lettering-turn', pageNumber, cutHash);
@@ -1472,7 +1781,7 @@ async function buildUnitEntry(scope: UnitScope, plannedUnit: ExtractionUnit, sta
             entry: syntheticVectorOnlyEntry(pageNumber, box, pageArea > 0 ? rectArea(box) / pageArea : 0),
             classification: 'undecided',
             confidence: confidenceForReason('Z1-no-strong-signal'),
-            extractSource: rasterUnderText ? 'region-render' : extractResult.source,
+            extractSource: rendered ? 'region-render' : extractResult.source,
             contentHash: cutHash,
             width: cut.width,
             height: cut.height,

@@ -305,6 +305,33 @@ describe('classifyImages', () => {
       expect(twice.some((c) => c.reason === 'Z31-fastener-over-picture-edge')).toBe(false);
     });
 
+    it('a strip of tape laid askew over the edge of a photo laid askew is hidden, the photo is not', () => {
+      // On an inner page (on the first, the lettering over a cover is looked for first).
+      const page5 = (e: ImageEntry): ImageEntry => ({ ...e, occurrences: e.occurrences.map((o) => ({ ...o, page: 5 })) });
+      const turned = (e: ImageEntry): ImageEntry => page5({ ...e, occurrences: e.occurrences.map((o) => ({ ...o, placement: { rotated: true } })) });
+      const classifyAll = (entries: ImageEntry[], hideTinyImages = true) => classifyImages(entries, pageBoxMap([5]), new Map(), { hideTinyImages });
+      const photo = turned({ ...at('photo', { minX: 143, minY: 274, maxX: 495, maxY: 548 }, 122, 0.199), intrinsicWidth: 674, intrinsicHeight: 505 });
+      const tape = turned({ ...at('tape', { minX: 85, minY: 470, maxX: 235, maxY: 583 }, 140, 0.035), intrinsicWidth: 288, intrinsicHeight: 100 });
+      const results = classifyAll([photo, tape], false);
+      expect(reasonOf(results, tape).reason).toBe('Z35-tape-over-picture-corner');
+      expect(reasonOf(results, photo).classification).not.toBe('decoration');
+      // An upright strip, or one lying wholly on the photo (a caption), is no tape over its edge.
+      const upright = page5({ ...at('upright', { minX: 85, minY: 470, maxX: 235, maxY: 583 }, 140, 0.035), intrinsicWidth: 288, intrinsicHeight: 100 });
+      expect(reasonOf(classifyAll([photo, upright], false), upright).reason).not.toBe('Z35-tape-over-picture-corner');
+      const onIt = turned({ ...at('onIt', { minX: 200, minY: 300, maxX: 350, maxY: 340 }, 140, 0.012), intrinsicWidth: 288, intrinsicHeight: 80 });
+      expect(reasonOf(classifyAll([photo, onIt], false), onIt).reason).not.toBe('Z35-tape-over-picture-corner');
+    });
+
+    it('a strip of tape stored upside down over the edge of a photo turned steeply is hidden: it lies on the photo, not on its box', () => {
+      // The photo turned by 43°: the strip across its top edge lies nearly all within the upright box round it, half on the photo itself.
+      const placed = (e: ImageEntry, ctm: number[], placement: { rotated: true; quarterTurns?: 2 }): ImageEntry => ({ ...e, occurrences: e.occurrences.map((o) => ({ ...o, page: 5, ctm, placement })) });
+      const photo = placed({ ...at('photo', { minX: 62, minY: 67, maxX: 548, maxY: 542 }, 75, 0.477), intrinsicWidth: 872, intrinsicHeight: 490 }, [319.9, -295.7, 166.2, 179.8, 62.4, 362.7], { rotated: true });
+      const tape = placed({ ...at('tape', { minX: 163, minY: 505, maxX: 309, maxY: 546 }, 93, 0.012), intrinsicWidth: 288, intrinsicHeight: 70 }, [-143.4, 6.9, -1.7, -34.6, 308.5, 539.1], { rotated: true, quarterTurns: 2 });
+      const results = classifyImages([photo, tape], pageBoxMap([5]), new Map(), { hideTinyImages: false });
+      expect(reasonOf(results, tape).reason).toBe('Z35-tape-over-picture-corner');
+      expect(reasonOf(results, photo).classification).not.toBe('decoration');
+    });
+
     it('a translucent splash under a picture painted on it is its ground, not a picture joining it to the next one', () => {
       // Three weapons, each on a yellow splash at 20%; the middle splash, too large for the halftone rule, reaches the third weapon.
       const splash = { ...at('splash', { minX: 237, minY: 287, maxX: 409, maxY: 470 }, 866, 0.065, 0.2), maxOpacity: 0.2, intrinsicWidth: 247, intrinsicHeight: 183 };

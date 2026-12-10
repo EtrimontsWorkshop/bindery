@@ -2,6 +2,7 @@ import { EXTREME_ASPECT_RATIO_DECORATION_THRESHOLD, type ImageClassification } f
 import type { ExtractSource } from './extract.js';
 import type { GridDetectionResult } from './detectGrid.js';
 import type { DecodedImage } from './normalizeDecodedImage.js';
+import type { Rect } from '../geometry.js';
 import type { ImageEntry } from '../inventory/imageRegistry.js';
 import type { Diagnostic } from '../text/types.js';
 
@@ -640,6 +641,9 @@ export interface PreparedEntryForFinalize<TPayload> {
   textOnPaperCard?: boolean;
   /** The picture is a card or box of text (it is a `decoration` for that reason only): the review can offer it on request, see `CIFImage.holdsText`. */
   holdsText?: boolean;
+  /** Where the page shows the picture, when that is not its entry's first placement: a picture put together from pieces covers the box of them all, not
+   * the place of the piece that stands for it. See `placedOnPage`. */
+  placement?: { page: number; bbox: Rect };
   /** See `computeWhiteOpaqueShare`. Optional — no value skips the "white shape" rule. */
   whiteOpaqueShare?: number;
   /** See `computeDarkOpaqueShare`. Optional — no value skips the "black shape" rule. */
@@ -677,7 +681,24 @@ export interface FinalizedImage<TPayload> {
   suggestedGrid?: GridDetectionResult;
   /** See `PreparedEntryForFinalize.holdsText`. */
   holdsText?: boolean;
+  /** See `PreparedEntryForFinalize.placement`. */
+  placement?: { page: number; bbox: Rect };
   payload: TPayload;
+}
+
+/** The placement of a picture that lies at `box` on `page` and is made of more than its entry's raster (pieces laid or rendered together), when
+ * that is not where its entry is first placed; `undefined` when it is (see `PreparedEntryForFinalize.placement`). */
+export function placementOnPage(entry: ImageEntry, page: number, box: Rect): { page: number; bbox: Rect } | undefined {
+  const first = entry.occurrences[0];
+  // Its raster shown on an earlier page already (a picture across a spread, put together on the second page too): it lies where it is first shown.
+  if (first !== undefined && first.page < page) return undefined;
+  const same = first !== undefined && first.page === page && first.bbox.minX === box.minX && first.bbox.minY === box.minY && first.bbox.maxX === box.maxX && first.bbox.maxY === box.maxY;
+  return same ? undefined : { page, bbox: box };
+}
+
+/** The page and the box where the page shows a picture: its own placement, else its entry's first one. */
+export function placedOnPage(image: { entry: ImageEntry; placement?: { page: number; bbox: Rect } }): { page: number; bbox: Rect } | undefined {
+  return image.placement ?? image.entry.occurrences[0];
 }
 
 export interface FinalizeResult<TPayload> {
@@ -926,7 +947,11 @@ export function finalizeImages<TPayload>(
       classification: representative.classification,
       nearStatblockOrHeading: representative.entry.objId !== null && nearStatblockOrHeadingByObjId.has(representative.entry.objId),
     });
-    images.push({ ...representative, targetKind });
+    // A picture the page shows again further on (the same pixels from another raster) lies where it is first shown.
+    const first = group.reduce((earliest, d) => ((placedOnPage(d)?.page ?? Infinity) < (placedOnPage(earliest)?.page ?? Infinity) ? d : earliest), representative);
+    const shown = placedOnPage(first);
+    const placement = first === representative ? representative.placement : shown === undefined ? undefined : placementOnPage(representative.entry, shown.page, shown.bbox);
+    images.push({ ...representative, placement, targetKind });
   }
 
   return {

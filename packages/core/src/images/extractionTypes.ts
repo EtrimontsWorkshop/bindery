@@ -1,4 +1,4 @@
-import type { Rect } from '../geometry.js';
+import type { Matrix, Rect } from '../geometry.js';
 import type { ImageEntry } from '../inventory/imageRegistry.js';
 import type { VectorRegion, VectorShape } from '../inventory/vectorRegistry.js';
 import type { Diagnostic } from '../text/types.js';
@@ -109,6 +109,12 @@ export interface ExtractionUnit {
   reason: string;
   /** For a drawing of vector paths: the boxes of the shapes it is made of (see `vectorFigures.ts`). */
   shapeBoxes?: readonly Rect[];
+  /** For a picture painted on the page's tiles: the cards of the page's text over it that it could not be cut back from, painted over in the paper's colour (see `paintedOverInPaper`). */
+  paperPatches?: { readonly boxes: readonly Rect[]; readonly rgb: readonly [number, number, number] };
+  /** For a picture painted on the page's tiles: the share of its box that is paint (see `paintShareIn`). */
+  paintShare?: number;
+  /** For one of several sheets laid side by side in one raster: the matrix laying that sheet (the unit square onto it, see `sheetsSideBySide.ts`). */
+  sheetMatrix?: Matrix;
 }
 
 /** The left half of a picture across a spread, kept until its right half is extracted on the next page. */

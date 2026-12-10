@@ -1,7 +1,7 @@
 import { unionRect } from '../geometry.js';
 import type { Rect } from '../geometry.js';
 import type { EncodedImage } from '../images/encodeImage.js';
-import type { FinalizedImage } from '../images/finalize.js';
+import { placedOnPage, type FinalizedImage } from '../images/finalize.js';
 import type { SemanticBlock } from '../semantic/blockBuilder.js';
 import type { Diagnostic } from '../text/types.js';
 import { blocksToHtml, type EmbeddedImageForHtml } from './blocksToHtml.js';
@@ -58,7 +58,7 @@ function buildCIFImages(images: readonly FinalizedImage<EncodedImage>[]): { cifI
     // A box of text hidden as a decoration is the one exception: it enters as `undecided`, marked, for the review to offer on request.
     const boxOfText = img.classification === 'decoration' && img.holdsText === true;
     if (img.classification !== 'content' && img.classification !== 'undecided' && !boxOfText) continue;
-    const occ = img.entry.occurrences[0];
+    const occ = placedOnPage(img);
     if (!occ) continue;
     const id = img.entry.objId ?? `cif-image-${autoIndex++}`;
     cifImages.push({

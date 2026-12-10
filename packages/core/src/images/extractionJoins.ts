@@ -1,13 +1,14 @@
 import { rectArea, rectIntersection, unionRect, type Matrix, type Rect } from '../geometry.js';
 import type { ImageEntry } from '../inventory/imageRegistry.js';
+import { clipPathBBox } from '../inventory/clipPaths.js';
 import type { VectorShape } from '../inventory/vectorRegistry.js';
-import { confidenceForReason, FLUSH_UNDECIDED_REASON, isBackdropShape, isTranslucentEverywhere, type ClassifiedImage } from './classify.js';
+import { confidenceForReason, FLUSH_UNDECIDED_REASON, MASKED_STRIP_REASON, isBackdropShape, isTranslucentEverywhere, type ClassifiedImage } from './classify.js';
 import { isFormOrTable, looksLikeDocument, looksLikeDocumentOnDark, looksLikeHandwrittenNote, looksLikeLargePrintNote, looksLikePageOfDocuments, looksLikeSlantedDocuments, measureRasterText } from './rasterText.js';
 import type { DecodedImage } from './normalizeDecodedImage.js';
 import { findLineDrawings, findShapeDrawings, type LineDrawing } from './vectorFigures.js';
 import { CO_MEMBER_SIGNIFICANT_AREA } from './strategy.js';
 import type { ExtractionUnit } from './extractionTypes.js';
-import { BOXES_MAX_OVERLAP_SHARE, CLIPPED_PIECES_REASON, FRAMES_MAX_OVERLAP_SHARE, GRID_PICTURE_MIN_TILES, LAYOUT_CARD_MIN_AREA, MOSAIC_MAX_SEAM_DIFFERENCE, MOSAIC_MAX_SEAM_PT, MOSAIC_TILE_MAX_PAGE_SHARE, SLICED_PICTURE_REASON, SMALL_SLICED_PICTURE_MIN_PIECES, SPLIT_BANNER_MASKED_MIN_AREA, SPLIT_BANNER_REPRESENTATIVE_MIN_AREA, SPLIT_TEXT_CARD_MAX_PICTURE_ON_CARD, SPLIT_TEXT_CARD_MIN_COVERAGE, SPLIT_TEXT_CARD_PICTURE_MIN_AREA, TILED_RECTANGLE_MAX_FILL_ERROR, TILED_RECTANGLE_MAX_STRIPS, TILED_RECTANGLE_MIN_STRIP_ASPECT, type TileSource, areMosaicTiles, areSeamedTiles, areSlicesOfOnePicture, isPanelBehindFigure, isPieceOf, isRepaintOf, joinBrickTiles, seamDifference, visibleWindow, windowsAreApart, withoutRepaints } from './extractionPieces.js';
+import { BOXES_MAX_OVERLAP_SHARE, CLIPPED_PIECES_REASON, FRAMES_MAX_OVERLAP_SHARE, GRID_PICTURE_MIN_TILES, LAYOUT_CARD_MIN_AREA, MOSAIC_MAX_SEAM_DIFFERENCE, MOSAIC_MAX_SEAM_PT, MOSAIC_TILE_MAX_PAGE_SHARE, SLICED_PICTURE_REASON, SMALL_SLICED_PICTURE_MIN_PIECES, SPLIT_BANNER_MASKED_MIN_AREA, SPLIT_BANNER_REPRESENTATIVE_MIN_AREA, SPLIT_TEXT_CARD_MAX_PICTURE_ON_CARD, SPLIT_TEXT_CARD_MIN_COVERAGE, SPLIT_TEXT_CARD_PICTURE_MIN_AREA, TILED_RECTANGLE_MAX_FILL_ERROR, TILED_RECTANGLE_MAX_STRIPS, TILED_RECTANGLE_MIN_STRIP_ASPECT, TILED_RECTANGLE_MIN_TILES_WITH_SQUAT_PIECE, type TileSource, areMosaicTiles, areSeamedTiles, areSlicesOfOnePicture, isPanelBehindFigure, isPieceOf, showsWholeBox, isRepaintOf, joinBrickTiles, meetEdgeToEdge, seamDifference, visibleWindow, windowsAreApart, withoutRepaints } from './extractionPieces.js';
 import { HIGH_TEXT_COVERAGE_REASON, SPLIT_OFF_MIN_AREA, SPLIT_PEER_MIN_SHARE, textCoverage } from './extractionLooks.js';
 
 /**
@@ -27,10 +28,18 @@ export function joinMosaicTiles(units: readonly ExtractionUnit[], leftovers: rea
   const meetSeamlessly = (a: ExtractionUnit, b: ExtractionUnit): boolean =>
     a.memberEntries.some((ma) =>
       b.memberEntries.some((mb) => {
-        const boxA = ma.occurrences.find((o) => o.page === a.page)?.bbox;
-        const boxB = mb.occurrences.find((o) => o.page === b.page)?.bbox;
-        if (boxA === undefined || boxB === undefined || ma.maxRelativeArea >= MOSAIC_TILE_MAX_PAGE_SHARE || mb.maxRelativeArea >= MOSAIC_TILE_MAX_PAGE_SHARE) return false;
-        const difference = seamDifference({ box: boxA, fingerprint: ma.contentFingerprint }, { box: boxB, fingerprint: mb.contentFingerprint });
+        const occA = ma.occurrences.find((o) => o.page === a.page);
+        const occB = mb.occurrences.find((o) => o.page === b.page);
+        if (occA === undefined || occB === undefined || ma.maxRelativeArea >= MOSAIC_TILE_MAX_PAGE_SHARE || mb.maxRelativeArea >= MOSAIC_TILE_MAX_PAGE_SHARE) return false;
+        // Mirrored tiles blended into the page are taken from their own pixels and joined later, where their mirroring is read (a unit of them
+        // here would be taken as its largest tile alone).
+        const mirrored = (o: typeof occA): boolean => o.placement?.flipX === true || o.placement?.flipY === true;
+        if ((mirrored(occA) && occA.blended === true) || (mirrored(occB) && occB.blended === true)) return false;
+        const difference = seamDifference(
+          // (a tile turned a quarter round is read as it is stored, as before: its mirroring says nothing of its columns)
+          { box: occA.bbox, fingerprint: ma.contentFingerprint, flipX: occA.placement?.rotated !== true && occA.placement?.flipX, flipY: occA.placement?.rotated !== true && occA.placement?.flipY },
+          { box: occB.bbox, fingerprint: mb.contentFingerprint, flipX: occB.placement?.rotated !== true && occB.placement?.flipX, flipY: occB.placement?.rotated !== true && occB.placement?.flipY },
+        );
         return difference !== null && difference <= MOSAIC_MAX_SEAM_DIFFERENCE;
       }),
     );
@@ -174,7 +183,7 @@ export function turnedPiecesFrame(pieces: readonly { ctm: Matrix; width: number;
  * Rasters laid over one another (source over, in the order of `index`) in `box`, each over its own box (PDF points, y up), at the finest
  * scale of them.
  */
-export function composeOverBox(pieces: readonly { image: DecodedImage; box: Rect; index: number }[], box: Rect): DecodedImage | null {
+export function composeOverBox(pieces: readonly { image: DecodedImage; box: Rect; index: number; flipX?: boolean; flipY?: boolean }[], box: Rect): DecodedImage | null {
   const boxWidth = box.maxX - box.minX;
   const boxHeight = box.maxY - box.minY;
   if (pieces.length === 0 || boxWidth <= 0 || boxHeight <= 0) return null;
@@ -189,9 +198,11 @@ export function composeOverBox(pieces: readonly { image: DecodedImage; box: Rect
     const w = Math.max(1, Math.round((p.box.maxX - p.box.minX) * scale));
     const h = Math.max(1, Math.round((p.box.maxY - p.box.minY) * scale));
     for (let y = Math.max(0, y0); y < Math.min(height, y0 + h); y++) {
-      const sy = Math.min(p.image.height - 1, Math.floor(((y - y0) * p.image.height) / h));
+      const ry = Math.min(p.image.height - 1, Math.floor(((y - y0) * p.image.height) / h));
+      const sy = p.flipY === true ? p.image.height - 1 - ry : ry;
       for (let x = Math.max(0, x0); x < Math.min(width, x0 + w); x++) {
-        const sx = Math.min(p.image.width - 1, Math.floor(((x - x0) * p.image.width) / w));
+        const rx = Math.min(p.image.width - 1, Math.floor(((x - x0) * p.image.width) / w));
+        const sx = p.flipX === true ? p.image.width - 1 - rx : rx;
         const si = (sy * p.image.width + sx) * 4;
         const di = (y * width + x) * 4;
         const a = p.image.rgba[si + 3]! / 255;
@@ -498,6 +509,26 @@ export const GRID_PICTURE_REASON = 'Z27-picture-in-grid-tiles';
 export const FORM_PAGE_ELEMENT_REASON = 'Z18-form-page-element';
 /** The classifier's reason for a picture too small to be offered, which may be a tile of a grid. */
 export const TINY_UNDECIDED_REASON = 'Z16-tiny-undecided';
+/**
+ * Whether a classified picture left out of the units may still be a tile of a picture (see `joinTiledRectangles`): offered or undecided, a small
+ * picture of a crowded page or one too small to be offered, or a masked strip taken for tape (a map stored as a stack of strips, one of them with
+ * a mask: left out, it cuts the map in two).
+ */
+export function mayBeTileOfPicture(c: ClassifiedImage): boolean {
+  return c.classification === 'content' || c.classification === 'undecided' || c.reason === FORM_PAGE_ELEMENT_REASON || c.reason === TINY_UNDECIDED_REASON || c.reason === MASKED_STRIP_REASON;
+}
+
+/**
+ * Whether two boxes set edge to edge share a corner: along the seam, both start or both end together (within `MOSAIC_MAX_SEAM_PT`). The tiles
+ * of a picture cut into two rasters do; two sheets laid one under the other, the narrower set in from both ends of the wider (by 6 and 11 pt,
+ * its paper as plain at the seam as the other's), do not. A picture cut into more bricks may lay one against another anywhere along its side
+ * (a blueprint in four pieces of different sizes).
+ */
+export function shareCorner(a: Rect, b: Rect): boolean {
+  const near = (x: number, y: number): boolean => Math.abs(x - y) <= MOSAIC_MAX_SEAM_PT;
+  const stacked = near(a.maxY, b.minY) || near(b.maxY, a.minY);
+  return stacked ? near(a.minX, b.minX) || near(a.maxX, b.maxX) : near(a.minY, b.minY) || near(a.maxY, b.maxY);
+}
 
 export function joinTiledRectangles(
   units: ExtractionUnit[],
@@ -536,13 +567,20 @@ export function joinTiledRectangles(
     return gridSides.has(`${page}:w${Math.round(box.maxX - box.minX)}`) || gridSides.has(`${page}:h${Math.round(box.maxY - box.minY)}`);
   };
   const gridTiles = new Set<ImageEntry>();
+  // A piece of a crowded page left out for the crowd, not for what it shows, takes part whatever its shape, but only among more tiles (see
+  // `TILED_RECTANGLE_MIN_TILES_WITH_SQUAT_PIECE`).
+  const squat = new Set<ImageEntry>();
   const strips: ExtractionUnit[] = single
     .filter((c) => {
       const box = c.entry.occurrences[0]!.bbox;
       const w = box.maxX - box.minX;
       const h = box.maxY - box.minY;
       if (isGridTile(c)) gridTiles.add(c.entry);
-      return Math.min(w, h) > 0 && (isGridTile(c) || Math.max(w, h) >= TILED_RECTANGLE_MIN_STRIP_ASPECT * Math.min(w, h));
+      if (Math.min(w, h) <= 0) return false;
+      if (isGridTile(c) || Math.max(w, h) >= TILED_RECTANGLE_MIN_STRIP_ASPECT * Math.min(w, h)) return true;
+      if (c.reason !== FORM_PAGE_ELEMENT_REASON) return false;
+      squat.add(c.entry);
+      return true;
     })
     .map((c) => ({ representativeEntry: c.entry, memberEntries: [c.entry], page: c.entry.occurrences[0]!.page, bbox: c.entry.occurrences[0]!.bbox, clusterMemberCount: 1, classification: c.classification === 'content' ? ('content' as const) : ('undecided' as const), confidence: c.confidence, reason: c.reason }));
   const isStrip = new Set(strips);
@@ -585,7 +623,8 @@ export function joinTiledRectangles(
   // the rectangle: the strips that keep it whole are taken in, the most of them that do. The units are all kept.
   const pictures: ExtractionUnit[][] = [];
   const grids: ExtractionUnit[][] = [];
-  for (const group of groups.values()) {
+  for (const found of groups.values()) {
+    const group = found.length >= TILED_RECTANGLE_MIN_TILES_WITH_SQUAT_PIECE ? found : found.filter((u) => !squat.has(u.representativeEntry!));
     const kept = group.filter((u) => !isStrip.has(u));
     const optional = group.filter((u) => isStrip.has(u));
     // A picture stored as a grid of small tiles, none of them offered by itself: the whole grid, when it fills its rectangle.
@@ -594,6 +633,9 @@ export function joinTiledRectangles(
       continue;
     }
     if (kept.length === 0 || group.length < 2) continue;
+    // Two pictures of their own and nothing else, sharing no corner, are not tiles of one (see `shareCorner`); the bricks of a picture cut
+    // into more pieces need not share one.
+    if (group.length === 2 && kept.length === 2 && !shareCorner(group[0]!.bbox, group[1]!.bbox)) continue;
     if (fillsRectangle(group)) {
       pictures.push(group);
       continue;
@@ -653,8 +695,93 @@ export const SHAPE_DRAWING_MIN_SHEET_COVER = 0.6;
  * Measured on three books: the plans and elevations 0-0.17 (the labels of rooms and streets), a page of tables 0.42.
  */
 export const LINE_DRAWING_MAX_WORD_COVERAGE = 0.25;
+/**
+ * A drawing in lines over the whole page (a city plan drawn to the page's edges, its streets in lines and its parks rasters laid on it) is
+ * the page's map: taken whole, not cut to the rasters it lies over. It covers this share of the page at least, in this many lines at least,
+ * this share of them with their middle in the middle of the page (half its width, half its height): an ornament of lines framing the page has
+ * none there. Measured on one book: a plan of 631 lines over the whole page, its parks and shadows six rasters.
+ */
+export const PAGE_MAP_MIN_PAGE_SHARE = 0.9;
+export const PAGE_MAP_MIN_LINES = 200;
+export const PAGE_MAP_MIN_CENTRE_SHARE = 0.2;
+/**
+ * ...and its streets run off the page on all four sides: at least this many lines reach within `PAGE_MAP_EDGE_PT` of each edge. A map in a
+ * frame, the lines of its grid over the page together with the page's own rules, tabs and running heads, reaches one or two of them only.
+ * Measured on three books: the plans drawn to the page's edges 5-27 lines at each; the maps in frames, and the halves of a map across a spread,
+ * none at the top (0-2) and few at the bottom.
+ */
+export const PAGE_MAP_MIN_EDGE_LINES = 5;
+export const PAGE_MAP_EDGE_PT = 15;
+/**
+ * ...or it is a map within a margin all round the page (a map printed as a sheet of its own, its frame a little in from the page's edges): its
+ * lines reach within this many points of each edge, and it runs off no two opposite edges, as a half of a map across a spread does at the gutter
+ * and the outer edge. Measured: a map within a 36-point margin 8-30 lines within 60 points of each edge, none of its opposite edges both run off;
+ * the halves of spread maps 5-133 within 60 points, both their sides run off (15-21 lines each); the maps in frames in a book none at the top.
+ */
+export const PAGE_MAP_FRAMED_EDGE_PT = 60;
 /** Units at least this share of the page are its background, which a drawing lies on as any other page content does: not looked at. */
 export const LINE_DRAWING_MAX_UNIT_PAGE_SHARE = 0.9;
+
+/** A page drawn over its ground in this many line drawings at least is one map (the plan of a city: its quarters, parks and labels each a raster of their own, drawn over the streets). */
+export const MAP_MIN_DRAWINGS = 12;
+/** The ground of a map: a layer over this share of the page at least, and short of the page's own paper. */
+export const MAP_GROUND_MIN_SHARE = 0.5;
+export const MAP_GROUND_MAX_SHARE = 0.98;
+/** The drawings lie on the ground: this share of them, each with this share of it (on the page) within the ground. */
+export const MAP_MIN_DRAWINGS_ON_GROUND = 0.9;
+export const MAP_DRAWING_MIN_INSIDE = 0.9;
+/** A ground running off the page on this many sides makes the map one printed to the page's edges. */
+export const MAP_FULL_BLEED_MIN_SIDES = 3;
+
+/**
+ * The place of a map the page draws over a ground as large as itself: many line drawings (see `withLineDrawings`), each found on a raster of
+ * its own, that lie on one layer of the page short of its paper. The place is the largest such layer within the page (its outline may be a
+ * mask: the map's frame, cut to shape), or the whole page when that layer runs off it on three sides. Null when the drawings are few, or lie on no one layer (drawings scattered over a page of text).
+ */
+export function groundOfMap(drawings: readonly Rect[], layers: readonly Rect[], pageBox: Rect): Rect | null {
+  const onPage = drawings.map((d) => rectIntersection(d, pageBox)).filter((r): r is Rect => r !== null);
+  if (onPage.length < MAP_MIN_DRAWINGS) return null;
+  const pageArea = rectArea(pageBox);
+  const inside = (d: Rect, box: Rect): boolean => rectArea(rectIntersection(d, box) ?? { minX: 0, minY: 0, maxX: 0, maxY: 0 }) >= MAP_DRAWING_MIN_INSIDE * rectArea(d);
+  let best: { box: Rect; layer: Rect } | null = null;
+  for (const layer of layers) {
+    const box = rectIntersection(layer, pageBox);
+    if (box === null || rectArea(box) < MAP_GROUND_MIN_SHARE * pageArea || rectArea(box) >= MAP_GROUND_MAX_SHARE * pageArea) continue;
+    if (onPage.filter((d) => inside(d, box)).length < MAP_MIN_DRAWINGS_ON_GROUND * onPage.length) continue;
+    if (best === null || rectArea(box) > rectArea(best.box)) best = { box, layer };
+  }
+  if (best === null) return null;
+  // A ground running off the page on three sides is a map printed to the page's edges (its sea drawn in shapes past the ground's fourth side): the
+  // whole page.
+  const { layer } = best;
+  const bleeds = [layer.minX < pageBox.minX, layer.minY < pageBox.minY, layer.maxX > pageBox.maxX, layer.maxY > pageBox.maxY].filter(Boolean).length;
+  return bleeds >= MAP_FULL_BLEED_MIN_SIDES ? { ...pageBox } : best.box;
+}
+
+/** A drawing in lines that is the map of the whole page (see `PAGE_MAP_MIN_PAGE_SHARE`). */
+export function isPageMap(drawing: LineDrawing, pageBox: Rect): boolean {
+  const onPage = rectIntersection(drawing.bbox, pageBox);
+  if (onPage === null || rectArea(onPage) < PAGE_MAP_MIN_PAGE_SHARE * rectArea(pageBox) || drawing.lines.length < PAGE_MAP_MIN_LINES) return false;
+  const w = pageBox.maxX - pageBox.minX;
+  const h = pageBox.maxY - pageBox.minY;
+  const middle = { minX: pageBox.minX + w / 4, minY: pageBox.minY + h / 4, maxX: pageBox.maxX - w / 4, maxY: pageBox.maxY - h / 4 };
+  const inMiddle = drawing.lines.filter((l) => {
+    const cx = (l.minX + l.maxX) / 2;
+    const cy = (l.minY + l.maxY) / 2;
+    return cx >= middle.minX && cx <= middle.maxX && cy >= middle.minY && cy <= middle.maxY;
+  }).length;
+  if (inMiddle < PAGE_MAP_MIN_CENTRE_SHARE * drawing.lines.length) return false;
+  const reaching = (edge: (l: Rect) => boolean): boolean => drawing.lines.filter(edge).length >= PAGE_MAP_MIN_EDGE_LINES;
+  const reachingWithin = (pt: number): [boolean, boolean, boolean, boolean] => [
+    reaching((l) => l.minX <= pageBox.minX + pt),
+    reaching((l) => l.minY <= pageBox.minY + pt),
+    reaching((l) => l.maxX >= pageBox.maxX - pt),
+    reaching((l) => l.maxY >= pageBox.maxY - pt),
+  ];
+  const [left, top, right, bottom] = reachingWithin(PAGE_MAP_EDGE_PT);
+  if (left && top && right && bottom) return true;
+  return reachingWithin(PAGE_MAP_FRAMED_EDGE_PT).every(Boolean) && !(left && right) && !(top && bottom);
+}
 
 /**
  * A picture the page draws in lines over its rasters (a floor plan, the elevation of a building, drawn over tiles of a
@@ -730,6 +857,12 @@ export function withLineDrawings(units: readonly ExtractionUnit[], lines: readon
       const over = eligible.filter((u) => drawing.lines.some((l) => centreIn(l, u.bbox)));
       const withOwn = over.filter((u) => ownDrawings.get(u)!.some((d) => rectIntersection(d.bbox, drawing.bbox) !== null));
       if (withOwn.length === 0) continue;
+      // A drawing over the whole page is the page's map, the rasters it lies over its parts (see `PAGE_MAP_MIN_PAGE_SHARE`).
+      const onPage = rectIntersection(drawing.bbox, pageBox);
+      if (onPage !== null && isPageMap(drawing, pageBox)) {
+        addDrawing(onPage, over);
+        continue;
+      }
       if (withOwn.length === 1) {
         const region = rectIntersection(drawing.bbox, over.map((u) => u.bbox).reduce((acc, b) => unionRect(acc, b)));
         if (region !== null) addDrawing(region, over);
@@ -786,7 +919,14 @@ export function withLineDrawings(units: readonly ExtractionUnit[], lines: readon
     const regions = regionsOf.get(unit) ?? [];
     for (const m of unit.memberEntries) {
       const box = boxOf(m, unit.page);
-      if (box === undefined || m.objId === null || groundsTaken.has(m) || share(box, regions) >= LINE_DRAWING_MIN_MEMBER_COVER) continue;
+      if (box === undefined || m.objId === null || groundsTaken.has(m)) continue;
+      // What the page shows of the raster: a raster running far past a small window the page cuts in it (a building of a town plan) shows
+      // nothing beside the drawing when the window lies within it.
+      const shown = (m.occurrences.find((o) => o.page === unit.page)?.clip?.paths ?? []).reduce<Rect>((b, path) => {
+        const bounds = clipPathBBox(path);
+        return bounds === null ? b : (rectIntersection(b, bounds) ?? b);
+      }, box);
+      if (share(box, regions) >= LINE_DRAWING_MIN_MEMBER_COVER || share(shown, regions) >= LINE_DRAWING_MIN_MEMBER_COVER) continue;
       out.push({ ...unit, representativeEntry: m, memberEntries: [m], bbox: box, clusterMemberCount: 1, reason: LINE_DRAWING_REMAINDER_REASON });
     }
   }
@@ -837,6 +977,13 @@ export function splitMosaicFromRest(unit: ExtractionUnit, classifiedByEntry: Rea
     return { ...unit, representativeEntry: representative, memberEntries: set, bbox: union(set), clusterMemberCount: set.length, classification: c?.classification ?? unit.classification, confidence: c?.confidence ?? unit.confidence, reason: sliced ? CLIPPED_PIECES_REASON : (c?.reason ?? unit.reason) };
   });
 }
+
+/**
+ * Two tiles of grids of their own (each meeting another raster of the unit at a seam) differ in pixel density by this share at least when they
+ * are two pictures: measured on one book, a plant laid over the page at 5.39 px/pt, the page's paper under it at 4.58 (0.15); the tiles of one
+ * grid are within `TILE_MAX_DENSITY_DIFFERENCE` of each other.
+ */
+export const GRIDS_MIN_DENSITY_DIFFERENCE = 0.1;
 
 export function splitUnitsOfDistinctPictures(
   units: readonly ExtractionUnit[],
@@ -913,16 +1060,54 @@ export function splitUnitsOfDistinctPictures(
         };
         const tileOf = (m: ImageEntry): TileSource | undefined => {
           const box = boxOnPage(m);
-          return box === undefined || m.intrinsicWidth === null || m.intrinsicHeight === null || visibleWindow(m, unit.page) !== undefined || m.occurrences.find((o) => o.page === unit.page)?.placement?.rotated === true ? undefined : { box, pixelWidth: m.intrinsicWidth, pixelHeight: m.intrinsicHeight };
+          return box === undefined || m.intrinsicWidth === null || m.intrinsicHeight === null || !showsWholeBox(m, unit.page) || m.occurrences.find((o) => o.page === unit.page)?.placement?.rotated === true ? undefined : { box, pixelWidth: m.intrinsicWidth, pixelHeight: m.intrinsicHeight };
         };
         const seamed = (i: number, j: number): boolean => {
           const a = tileOf(significant[i]!);
           const b = tileOf(significant[j]!);
           return a !== undefined && b !== undefined && areSeamedTiles(a, b);
         };
-        for (let i = 0; i < outlines.length; i++) for (let j = i + 1; j < outlines.length; j++) if (seamed(i, j) || !windowsAreApart(outlines[i] as readonly number[], outlines[j] as readonly number[], visibleWindow(significant[i]!, unit.page) === undefined && visibleWindow(significant[j]!, unit.page) === undefined ? BOXES_MAX_OVERLAP_SHARE : FRAMES_MAX_OVERLAP_SHARE)) parent[find(i)] = find(j);
+        // A tile of a picture cut into a grid (a plant stored as four rasters laid over the page) that overlaps a tile of another such grid (the
+        // page's paper, stored as a grid of its own) at another pixel density meets it at a strip of the page's ground copied into both: two
+        // pictures, however far the strip reaches into the smaller one, short of a frame's share.
+        const members = unit.memberEntries.map(tileOf);
+        const inGrid = significant.map((m) => {
+          const tile = tileOf(m);
+          return tile !== undefined && members.some((other, k) => other !== undefined && unit.memberEntries[k] !== m && areSeamedTiles(tile, other));
+        });
+        const densityOf = (t: TileSource): number => Math.sqrt((t.pixelWidth * t.pixelHeight) / ((t.box.maxX - t.box.minX) * (t.box.maxY - t.box.minY)));
+        const ofOtherGrids = (i: number, j: number): boolean => {
+          const a = tileOf(significant[i]!);
+          const b = tileOf(significant[j]!);
+          if (a === undefined || b === undefined || !inGrid[i] || !inGrid[j]) return false;
+          const da = densityOf(a);
+          const db = densityOf(b);
+          return Math.abs(da - db) > GRIDS_MIN_DENSITY_DIFFERENCE * Math.max(da, db) && windowsAreApart(outlines[i] as readonly number[], outlines[j] as readonly number[], FRAMES_MAX_OVERLAP_SHARE);
+        };
+        for (let i = 0; i < outlines.length; i++) for (let j = i + 1; j < outlines.length; j++) if (seamed(i, j) || (!ofOtherGrids(i, j) && !windowsAreApart(outlines[i] as readonly number[], outlines[j] as readonly number[], visibleWindow(significant[i]!, unit.page) === undefined && visibleWindow(significant[j]!, unit.page) === undefined ? BOXES_MAX_OVERLAP_SHARE : FRAMES_MAX_OVERLAP_SHARE))) parent[find(i)] = find(j);
         const components = new Map<number, ImageEntry[]>();
         significant.forEach((m, i) => components.set(find(i), [...(components.get(find(i)) ?? []), m]));
+        // The small tiles of a picture cut into a grid (a strip at its foot) go with the tiles they meet, not to waste.
+        for (const m of unit.memberEntries) {
+          if (significant.includes(m) || !isSolid(m)) continue;
+          const tile = tileOf(m);
+          const home = tile === undefined ? undefined : [...components.values()].find((members) => members.some((other) => { const t = tileOf(other); return t !== undefined && areSeamedTiles(tile, t); }));
+          if (home !== undefined) home.push(m);
+        }
+        // Small rasters that belong to none of them but meet one another edge to edge, together as large as a picture of consequence (a portrait
+        // stored as three pieces, each too small to count, at densities of their own): one picture of their own, not waste.
+        const housed = new Set([...components.values()].flat());
+        const loose = unit.memberEntries.filter((m) => !housed.has(m) && isSolid(m) && m.objId !== null && tileOf(m) !== undefined && !isTextCard(m) && classifiedByEntry.get(m) !== undefined);
+        const looseParent = loose.map((_, i) => i);
+        const looseFind = (i: number): number => {
+          while (looseParent[i] !== i) i = looseParent[i]!;
+          return i;
+        };
+        for (let i = 0; i < loose.length; i++) for (let j = i + 1; j < loose.length; j++) if (meetEdgeToEdge(boxOnPage(loose[i]!)!, boxOnPage(loose[j]!)!)) looseParent[looseFind(i)] = looseFind(j);
+        const looseGroups = new Map<number, ImageEntry[]>();
+        loose.forEach((m, i) => looseGroups.set(looseFind(i), [...(looseGroups.get(looseFind(i)) ?? []), m]));
+        let looseKey = -1;
+        for (const group of looseGroups.values()) if (group.length >= 2 && group.reduce((sum, m) => sum + m.maxRelativeArea, 0) >= CO_MEMBER_SIGNIFICANT_AREA) components.set(looseKey--, group);
         if (components.size >= 2) {
           return [...components.values()].flatMap((members): ExtractionUnit[] => {
             const representative = members.reduce((best, m) => (m.maxRelativeArea > best.maxRelativeArea ? m : best));
@@ -969,22 +1154,49 @@ export function splitUnitsOfDistinctPictures(
         return earlier !== undefined && isRepaintOf({ entry: k, box: earlier }, { entry: m, box });
       });
     };
-    return separate.filter((m, at) => !isRepaintOfEarlier(m, at)).flatMap((m): ExtractionUnit[] => {
-      const c = classifiedByEntry.get(m);
-      const boxes = m.occurrences.filter((o) => o.page === unit.page).map((o) => o.bbox);
-      if (!c || boxes.length === 0) return [];
-      return [
-        {
-          representativeEntry: m,
-          memberEntries: [m],
-          page: unit.page,
-          bbox: boxes.reduce((acc, b) => unionRect(acc, b)),
-          clusterMemberCount: 1,
-          classification: c.classification,
-          confidence: c.confidence,
-          reason: c.reason,
-        },
-      ];
-    });
+    const kept = separate.filter((m, at) => !isRepaintOfEarlier(m, at));
+    // The rasters of one picture cut into tiles (a page-wide illustration stored as a grid of rasters of the same density, edge to edge, its tiles
+    // of uneven sizes) are not pictures of their own: they stay together, with the small tiles of the grid that would be dropped by themselves.
+    const asTile = (m: ImageEntry): TileSource | undefined => {
+      const box = boxOnPage(m);
+      return box === undefined || m.intrinsicWidth === null || m.intrinsicHeight === null || !showsWholeBox(m, unit.page) || m.occurrences.find((o) => o.page === unit.page)?.placement?.rotated === true ? undefined : { box, pixelWidth: m.intrinsicWidth, pixelHeight: m.intrinsicHeight };
+    };
+    const smallTiles = unit.memberEntries.filter((m) => !kept.includes(m) && isSolid(m) && !isTextCard(m) && classifiedByEntry.get(m) !== undefined && asTile(m) !== undefined);
+    const all = [...kept, ...smallTiles];
+    const parent = all.map((_, i) => i);
+    const find = (i: number): number => {
+      while (parent[i] !== i) i = parent[i]!;
+      return i;
+    };
+    for (let i = 0; i < all.length; i++) {
+      for (let j = i + 1; j < all.length; j++) {
+        if (isTextCard(all[i]!) || isTextCard(all[j]!)) continue;
+        const a = asTile(all[i]!);
+        const b = asTile(all[j]!);
+        if (a !== undefined && b !== undefined && areSeamedTiles(a, b)) parent[find(i)] = find(j);
+      }
+    }
+    const components = new Map<number, ImageEntry[]>();
+    all.forEach((m, i) => components.set(find(i), [...(components.get(find(i)) ?? []), m]));
+    return [...components.values()]
+      .filter((members) => members.some((m) => kept.includes(m)))
+      .flatMap((members): ExtractionUnit[] => {
+        const representative = members.reduce((best, m) => (m.maxRelativeArea > best.maxRelativeArea ? m : best));
+        const c = classifiedByEntry.get(representative);
+        const boxes = members.flatMap((m) => m.occurrences.filter((o) => o.page === unit.page).map((o) => o.bbox));
+        if (!c || boxes.length === 0) return [];
+        return [
+          {
+            representativeEntry: representative,
+            memberEntries: members,
+            page: unit.page,
+            bbox: boxes.reduce((acc, b) => unionRect(acc, b)),
+            clusterMemberCount: members.length,
+            classification: members.some((m) => classifiedByEntry.get(m)?.classification === 'content') ? 'content' : c.classification,
+            confidence: c.confidence,
+            reason: c.reason,
+          },
+        ];
+      });
   });
 }

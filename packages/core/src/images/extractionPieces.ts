@@ -2,7 +2,7 @@ import { clusterByOverlap } from '../clustering.js';
 import { overlapRatio, rectArea, rectIntersection, unionRect, type Matrix, type Rect } from '../geometry.js';
 import type { ImageEntry } from '../inventory/imageRegistry.js';
 import { FINGERPRINT_GRID, type ContentFingerprint } from '../inventory/contentFingerprint.js';
-import { isBackdropShape, type ClassifiedImage } from './classify.js';
+import { isBackdropShape, REPEATED_NO_BLEED_REASON, type ClassifiedImage } from './classify.js';
 import { connectedGroups, type OpaqueMask } from './opaqueOverlap.js';
 import { clipsShareCorner, isShapedClip, pointInClipPath, type ClipInfo } from '../inventory/clipPaths.js';
 import { CO_MEMBER_SIGNIFICANT_AREA } from './strategy.js';
@@ -13,6 +13,18 @@ import type { ExtractionUnit } from './extractionTypes.js';
  * Image extraction, rules about pictures stored in PIECES: grouping candidates, ornaments at the edge, slices of one
  * picture, tiles with seams, repaints, and boxes kept clear of text. Moved out of `buildImageExtraction.ts` unchanged.
  */
+
+/**
+ * A picture over a blended drawing is one of its own when at most this many times as wide as it is tall, and this share of the page at least
+ * (see `partitionCandidatesIntoGroups`). Measured: the photos on a contents page 0.026 and 0.9; a name banner 2.0, an emblem 0.014.
+ */
+const OWN_ON_BLENDED_MAX_ASPECT = 1.8;
+const OWN_ON_BLENDED_MIN_AREA = 0.02;
+
+/** Whether every painting of `entry` is blended into what lies under it (a drawing multiplied over the page), not laid over it. */
+export function isBlendedEverywhere(entry: ImageEntry): boolean {
+  return entry.occurrences.length > 0 && entry.occurrences.every((o) => o.blended === true);
+}
 
 export function partitionCandidatesIntoGroups(candidates: readonly ClassifiedImage[]): ClassifiedImage[][] {
   const forcedFullBleed = candidates.filter(isForcedFullBleedContent);
@@ -75,8 +87,23 @@ export function partitionCandidatesIntoGroups(candidates: readonly ClassifiedIma
     // element C itself) — below the threshold, the element goes into the
     // shared clustering of the rest (or becomes its own separate, small
     // unit), and is NOT pulled into the anchor.
-    if (bestAnchor && overlapRatio(bestAnchor.entry.occurrences[0]!.bbox, bboxC) >= EDGE_TOUCH_MAX_OVERLAP_RATIO) {
-      anchorGroups.get(groupKeyOfAnchor.get(bestAnchor)!)!.push(c);
+    // A picture laid over a drawing that the page blends into its paper (photos set on a sketch multiplied over the page) is a picture of its
+    // own, not a part of that drawing: it is not pulled into it. A plaque or a banner across it (much wider than tall: a name under a
+    // portrait), or an emblem set on it (small), is the drawing's.
+    const ownOnBlended =
+      bestAnchor !== null &&
+      isBlendedEverywhere(bestAnchor.entry) &&
+      !isBlendedEverywhere(c.entry) &&
+      c.entry.maxRelativeArea >= OWN_ON_BLENDED_MIN_AREA &&
+      bboxC.maxX - bboxC.minX <= OWN_ON_BLENDED_MAX_ASPECT * (bboxC.maxY - bboxC.minY);
+    // Nor is a piece the book repeats on many pages: it is the layout's, laid on the drawing, not a part of it. A plaque (much wider than tall:
+    // the same blank banner under every portrait of a set of cards, the name set over it as the page's text) is no picture either, and is
+    // left out; a medallion (a character's face beside a box of rules) is a picture of its own.
+    const onAnchor = bestAnchor !== null && overlapRatio(bestAnchor.entry.occurrences[0]!.bbox, bboxC) >= EDGE_TOUCH_MAX_OVERLAP_RATIO;
+    const layoutPieceOnBlended = onAnchor && isBlendedEverywhere(bestAnchor!.entry) && !isBlendedEverywhere(c.entry) && c.reason === REPEATED_NO_BLEED_REASON;
+    if (layoutPieceOnBlended && bboxC.maxX - bboxC.minX > OWN_ON_BLENDED_MAX_ASPECT * (bboxC.maxY - bboxC.minY)) continue;
+    if (onAnchor && !ownOnBlended && !layoutPieceOnBlended) {
+      anchorGroups.get(groupKeyOfAnchor.get(bestAnchor!)!)!.push(c);
     } else {
       unassignedRest.push(c);
     }
@@ -333,6 +360,25 @@ export interface TileSource {
   pixelHeight: number;
 }
 
+/**
+ * A tile shown in a clip of its own is still a tile when the clip shows this share of its box at least: the tiles of an illustration clipped
+ * round the corner of a box of text laid over the picture's edge (a notch of a few points) are tiles of it all the same.
+ */
+export const TILE_WINDOW_MIN_SHARE = 0.9;
+
+/** Whether `entry` shows (nearly) all of its box on `page`: no clip, or a clip over `TILE_WINDOW_MIN_SHARE` of the box at least. */
+export function showsWholeBox(entry: ImageEntry, page: number): boolean {
+  const own = entry.occurrences.find((o) => o.page === page);
+  if (own === undefined) return false;
+  const paths = own.clip?.paths ?? [];
+  if (paths.length === 0) return true;
+  const box = own.bbox;
+  const area = (box.maxX - box.minX) * (box.maxY - box.minY);
+  // Each clip of the raster (they are intersected) shows most of the box: its polygons together (a clip that leaves out the thin strips of
+  // the rules laid over the picture is three rectangles).
+  return area > 0 && paths.every((polygons) => polygons.reduce((sum, polygon) => sum + (polygon.length >= 6 ? polygonArea(polygon) : 0), 0) >= TILE_WINDOW_MIN_SHARE * area);
+}
+
 /** True when the two rasters meet at a seam: edge to edge along one axis, aligned along the other, and of the same pixel density. */
 export function areSeamedTiles(a: TileSource, b: TileSource): boolean {
   const widthA = a.box.maxX - a.box.minX;
@@ -343,11 +389,21 @@ export function areSeamedTiles(a: TileSource, b: TileSource): boolean {
   const densityA = Math.sqrt((a.pixelWidth * a.pixelHeight) / (widthA * heightA));
   const densityB = Math.sqrt((b.pixelWidth * b.pixelHeight) / (widthB * heightB));
   if (Math.abs(densityA - densityB) > TILE_MAX_DENSITY_DIFFERENCE * Math.max(densityA, densityB)) return false;
+  return meetEdgeToEdge(a.box, b.box);
+}
+
+/** Whether two boxes meet edge to edge, side by side or one over the other, along nearly all of the shorter one's side (see `areSeamedTiles`). */
+export function meetEdgeToEdge(a: Rect, b: Rect): boolean {
+  const widthA = a.maxX - a.minX;
+  const heightA = a.maxY - a.minY;
+  const widthB = b.maxX - b.minX;
+  const heightB = b.maxY - b.minY;
+  if (widthA <= 0 || heightA <= 0 || widthB <= 0 || heightB <= 0) return false;
   const atSeam = (end: number, start: number): boolean => end - start <= TILE_SEAM_MAX_OVERLAP_PT && start - end <= TILE_SEAM_MAX_GAP_PT;
-  const alongX = Math.min(a.box.maxX, b.box.maxX) - Math.max(a.box.minX, b.box.minX);
-  const alongY = Math.min(a.box.maxY, b.box.maxY) - Math.max(a.box.minY, b.box.minY);
-  const sideBySide = (atSeam(a.box.maxX, b.box.minX) || atSeam(b.box.maxX, a.box.minX)) && alongY >= TILE_SEAM_MIN_ALIGNED_SHARE * Math.min(heightA, heightB);
-  const stacked = (atSeam(a.box.maxY, b.box.minY) || atSeam(b.box.maxY, a.box.minY)) && alongX >= TILE_SEAM_MIN_ALIGNED_SHARE * Math.min(widthA, widthB);
+  const alongX = Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX);
+  const alongY = Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+  const sideBySide = (atSeam(a.maxX, b.minX) || atSeam(b.maxX, a.minX)) && alongY >= TILE_SEAM_MIN_ALIGNED_SHARE * Math.min(heightA, heightB);
+  const stacked = (atSeam(a.maxY, b.minY) || atSeam(b.maxY, a.minY)) && alongX >= TILE_SEAM_MIN_ALIGNED_SHARE * Math.min(widthA, widthB);
   return sideBySide || stacked;
 }
 
@@ -378,7 +434,8 @@ export function windowsAreApart(a: readonly number[], b: readonly number[], maxS
  * picture cut into rasters (a map stored as a plan, a strip of its ground and a panel of its legend), when the side
  * they share is at least this share of each of the two sides: the seam runs from edge to edge of both (a small picture
  * set against a big one is not a tile of it). Measured on one book: the tiles of a map overlap
- * by 2.1-2.3 pt along 0.98-1 of their sides.
+ * by 2.1-2.3 pt along 0.98-1 of their sides. They share a corner besides: two sheets laid one under the other, the narrower set in from both
+ * ends of the wider, are two pictures (see `shareCorner` in `extractionJoins.ts`).
  */
 export const MOSAIC_MAX_SEAM_PT = 3;
 export const MOSAIC_MIN_SHARED_SIDE = 0.9;
@@ -420,9 +477,17 @@ export function areMosaicTiles(a: Rect, b: Rect): boolean {
   const hb = b.maxY - b.minY;
   const wa = a.maxX - a.minX;
   const wb = b.maxX - b.minX;
-  const sideBySide = (seam(a.maxX, b.minX) || seam(b.maxX, a.minX)) && sharedRun(a.minY, a.maxY, b.minY, b.maxY) >= MOSAIC_MIN_SHARED_SIDE * Math.max(ha, hb);
-  const stacked = (seam(a.maxY, b.minY) || seam(b.maxY, a.minY)) && sharedRun(a.minX, a.maxX, b.minX, b.maxX) >= MOSAIC_MIN_SHARED_SIDE * Math.max(wa, wb);
+  const sideBySide = (seam(a.maxX, b.minX) || seam(b.maxX, a.minX)) && sharedRun(a.minY, a.maxY, b.minY, b.maxY) >= MOSAIC_MIN_SHARED_SIDE * Math.max(ha, hb) && (seam(a.minY, b.minY) || seam(a.maxY, b.maxY));
+  const stacked = (seam(a.maxY, b.minY) || seam(b.maxY, a.minY)) && sharedRun(a.minX, a.maxX, b.minX, b.maxX) >= MOSAIC_MIN_SHARED_SIDE * Math.max(wa, wb) && (seam(a.minX, b.minX) || seam(a.maxX, b.maxX));
   return sideBySide || stacked;
+}
+
+/** A tile as `seamDifference` reads it: its box on the page, its content fingerprint, and whether it is painted mirrored. */
+export interface SeamTile {
+  box: Rect;
+  fingerprint?: ContentFingerprint;
+  flipX?: boolean;
+  flipY?: boolean;
 }
 
 /**
@@ -430,15 +495,16 @@ export function areMosaicTiles(a: Rect, b: Rect): boolean {
  * the cells of each fingerprint at the seam, at points along the run of it the two share. `null` when either has no
  * fingerprint or they do not meet.
  */
-export function seamDifference(a: { box: Rect; fingerprint?: ContentFingerprint }, b: { box: Rect; fingerprint?: ContentFingerprint }): number | null {
+export function seamDifference(a: SeamTile, b: SeamTile): number | null {
   if (!a.fingerprint || !b.fingerprint) return null;
   const n = FINGERPRINT_GRID;
   const near = (x: number, y: number): boolean => Math.abs(x - y) <= MOSAIC_MAX_SEAM_PT;
   // The fingerprint's cell at a point of the page (PDF space is y up; row 0 of a fingerprint is the top of the picture), at the given edge.
-  const cellAt = (t: { box: Rect; fingerprint?: ContentFingerprint }, x: number, y: number): number => {
+  // A raster painted mirrored (a tile turned half round: mirrored both ways) shows its last column at the left of its box.
+  const cellAt = (t: SeamTile, x: number, y: number): number => {
     const col = Math.min(n - 1, Math.max(0, Math.floor(((x - t.box.minX) / (t.box.maxX - t.box.minX)) * n)));
     const row = Math.min(n - 1, Math.max(0, Math.floor(((t.box.maxY - y) / (t.box.maxY - t.box.minY)) * n)));
-    return t.fingerprint![row * n + col]!;
+    return t.fingerprint![(t.flipY === true ? n - 1 - row : row) * n + (t.flipX === true ? n - 1 - col : col)]!;
   };
   const points: { xa: number; ya: number; xb: number; yb: number }[] = [];
   const along = (from: number, to: number): number[] => (to > from ? Array.from({ length: n }, (_, i) => from + ((i + 0.5) / n) * (to - from)) : []);
@@ -460,8 +526,8 @@ export function seamDifference(a: { box: Rect; fingerprint?: ContentFingerprint 
 /**
  * Tiles of one picture laid like bricks of different sizes, overlapping a little (see `BRICK_MAX_OVERLAP_PT`), most too small to be offered by
  * themselves: rasters of one pixel density (within `BRICK_MAX_DENSITY_DIFFERENCE`) that meet or overlap each other, with an offered picture among
- * them, and that cover the rectangle of their union (`BRICK_MIN_COVER`) without overlapping much (`BRICK_MAX_AREA_EXCESS`) and with little of the
- * page's text over them (`BRICK_MAX_TEXT_COVERAGE`: bricks under a box of text are its backdrop) are one picture. A
+ * them, and that cover the rectangle of their union (`BRICK_MIN_COVER`) without overlapping much (`BRICK_MAX_AREA_EXCESS`) are one picture
+ * (bricks under the page's text are the backdrop of one box of text, judged whole when they are all units of their own). A
  * raster that reaches the page's edge (a piece of the page's paper at its corner) is not one of them. Measured on one book: a scene cut into nine
  * rasters of 4.17-4.19 px/pt overlapping by up to 13 pt was offered as two of its pieces.
  */
@@ -473,12 +539,26 @@ export const BRICK_PAGE_EDGE_PT = 1;
 export const BRICK_COVER_GRID = 64;
 export const BRICK_MAX_TEXT_COVERAGE = 0.1;
 
-export function joinBrickTiles(units: ExtractionUnit[], leftovers: readonly ClassifiedImage[], isTile: (u: ExtractionUnit) => boolean, pageBoxByPage: ReadonlyMap<number, Rect> | undefined, textBoxesByPage: ReadonlyMap<number, readonly Rect[]> | undefined): ExtractionUnit[] {
+/** A matrix whose axes are turned by a whole number of quarter turns, not tilted (to `SQUARE_TURN_MAX_SKEW` of its scale). */
+const SQUARE_TURN_MAX_SKEW = 0.01;
+export function isSquareTurn(ctm: Matrix | undefined): boolean {
+  if (ctm === undefined) return false;
+  const [a, b, c, d] = ctm.map(Math.abs) as [number, number, number, number];
+  return (b <= SQUARE_TURN_MAX_SKEW * a && c <= SQUARE_TURN_MAX_SKEW * d) || (a <= SQUARE_TURN_MAX_SKEW * b && d <= SQUARE_TURN_MAX_SKEW * c);
+}
+
+export function joinBrickTiles(units: ExtractionUnit[], leftovers: readonly ClassifiedImage[], isTile: (u: ExtractionUnit) => boolean, pageBoxByPage: ReadonlyMap<number, Rect> | undefined, textBoxesByPage?: ReadonlyMap<number, readonly Rect[]>): ExtractionUnit[] {
   if (pageBoxByPage === undefined) return units;
   type Piece = { entry: ImageEntry; box: Rect; page: number; unit: ExtractionUnit | null };
+  // A brick stored sideways (turned upright on the page by a quarter turn) runs its rows down the page.
+  const sideways = (e: ImageEntry, page: number): boolean => {
+    const turns = e.occurrences.find((o) => o.page === page)?.placement?.quarterTurns;
+    return turns === 1 || turns === 3;
+  };
   const density = (p: Piece): [number, number] | null => {
     const full = p.entry.occurrences.find((o) => o.page === p.page)?.bbox;
-    return full && p.entry.intrinsicWidth && p.entry.intrinsicHeight && full.maxX > full.minX && full.maxY > full.minY ? [p.entry.intrinsicWidth / (full.maxX - full.minX), p.entry.intrinsicHeight / (full.maxY - full.minY)] : null;
+    const [pw, ph] = sideways(p.entry, p.page) ? [p.entry.intrinsicHeight, p.entry.intrinsicWidth] : [p.entry.intrinsicWidth, p.entry.intrinsicHeight];
+    return full && pw && ph && full.maxX > full.minX && full.maxY > full.minY ? [pw / (full.maxX - full.minX), ph / (full.maxY - full.minY)] : null;
   };
   const sameDensity = (a: Piece, b: Piece): boolean => {
     const da = density(a);
@@ -492,7 +572,9 @@ export function joinBrickTiles(units: ExtractionUnit[], leftovers: readonly Clas
   // The part of a raster that shows: its box, cut by its clip when that is a rectangle (a brick cut short where the next one lies over it).
   const plain = (e: ImageEntry, page: number): Rect | undefined => {
     const occ = e.occurrences.find((o) => o.page === page);
-    if (occ === undefined || occ.placement?.rotated === true) return undefined;
+    if (occ === undefined) return undefined;
+    // A brick turned by a whole number of quarter turns, not tilted, fills its box as an upright one does.
+    if (occ.placement?.rotated === true) return occ.placement.quarterTurns !== undefined && occ.clip === undefined && isSquareTurn(occ.ctm) ? occ.bbox : undefined;
     if (occ.clip === undefined) return occ.bbox;
     const window = visibleWindow(e, page);
     if (window === undefined || window.length !== 8) return undefined;
@@ -554,8 +636,9 @@ export function joinBrickTiles(units: ExtractionUnit[], leftovers: readonly Clas
       }
     }
     if (covered < BRICK_MIN_COVER * BRICK_COVER_GRID * BRICK_COVER_GRID) continue;
-    // Bricks under the page's text are the backdrop of a box of text, judged as such piece by piece.
-    if (textCoverage(bbox, textBoxesByPage?.get(group[0]!.page)) > BRICK_MAX_TEXT_COVERAGE) continue;
+    // Bricks under the page's text are the backdrop of a box of text: joined, they are judged as one box of text, not as its pieces. Only bricks
+    // that are units of their own, though: the loose elements of a form laid under the page's text are no bricks of anything.
+    if (textCoverage(bbox, textBoxesByPage?.get(group[0]!.page)) > BRICK_MAX_TEXT_COVERAGE && group.some((p) => p.unit === null)) continue;
     const entries = group.map((p) => p.entry);
     const representative = entries.reduce((best, e) => (e.maxRelativeArea > best.maxRelativeArea ? e : best));
     const first = groupUnits[0]!;
@@ -596,6 +679,12 @@ export const TILED_RECTANGLE_MAX_STRIPS = 10;
  * portrait (offered among the images with text) 1:1.
  */
 export const TILED_RECTANGLE_MIN_STRIP_ASPECT = 4;
+/**
+ * ... unless it is a small picture of a crowded page (left out for the crowd, not for what it shows), and the rectangle is made of this many
+ * tiles at least: a card of text stored as a few tiles of any shape. Measured on one book: a parchment note in three tiles, the squat one
+ * 169x138 pt; the piece of a box of text set under a picture is the only one beside it.
+ */
+export const TILED_RECTANGLE_MIN_TILES_WITH_SQUAT_PIECE = 3;
 /**
  * A picture stored as a grid of small rasters of one size (a portrait as 9 rows of 5): this many of them at least, set edge to edge, filling
  * their rectangle and running on across the seams. Each is too small to be offered by itself (taken for the parts of a form, or for a speck).

@@ -9,7 +9,8 @@ import type { PixelRect } from './picturesOnGround.js';
  *
  * The sheet is told by its colour: across the middle of the page, the rows and the columns where most of what lies there is off the page's
  * paper make one block, with the paper round it on all four sides. Measured on a book of handouts: a bluish sheet on cream paper and a tan
- * one on off-white differ from the paper by 14-30 (mean of the three channels); the paper itself varies by 4.
+ * one on off-white differ from the paper by 14-30 (mean of the three channels); the paper itself varies by 4. On another book, a sheet of a
+ * timetable, faintly yellowed, on white paper: 12 at its margins, less in places.
  */
 
 /** The work raster is at most this many pixels on its long edge. */
@@ -18,7 +19,7 @@ const WORK_LONG_EDGE = 400;
 const GROUND_BAND_FROM = 0.06;
 const GROUND_BAND_TO = 0.1;
 /** A pixel is off the paper when it differs from it by this much at least (mean of the three channels). */
-const OFF_GROUND = 10;
+const OFF_GROUND = 7;
 /** Rows and columns are measured across the middle of the page: this share of it on each side is left out (the frame, its ornaments). */
 const MIDDLE_FROM = 0.25;
 /** A row or a column is the sheet's when this share of it at least is off the paper... */

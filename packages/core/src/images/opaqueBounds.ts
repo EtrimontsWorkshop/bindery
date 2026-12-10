@@ -100,6 +100,11 @@ export function tightenToVisible(placed: Rect, bounds: FractionalBounds, placeme
 const MASK_SHOWS_MIN_LUMINANCE = 128;
 /** The rows of the shape that count for its sides: those at least this share as wide as its widest row (the corners of a tilted sheet are not). */
 const INNER_ROW_MIN_SHARE = 0.9;
+/**
+ * A sheet stands upright when its sides lean by this share of its width at most between the top and the bottom third of its rows (measured:
+ * 0.2-0.4% for cards with ornamented frames, their deepest notch 4-8% of the width in; a sheet a degree askew leans by about 2%).
+ */
+const UPRIGHT_MAX_LEAN_SHARE = 0.01;
 
 /**
  * The largest upright box within the part of `mask` that shows what it masks (see `MASK_SHOWS_MIN_LUMINANCE`), as fractions of the mask (x from
@@ -130,6 +135,16 @@ export function innerVisibleBounds(mask: DecodedImage): FractionalBounds | null 
   }
   if (widest === 0) return null;
   const sides = left.map((l, y) => (l >= 0 && right[y]! - l + 1 >= INNER_ROW_MIN_SHARE * widest ? y : -1)).filter((y) => y >= 0);
+  // A sheet standing upright, its rim ragged or ornamented (a card with a decorated frame): its sides are where most of its rows begin and end,
+  // its top and bottom its first and last rows that count; the deepest notch of its rim is no side of it.
+  const third = Math.floor(sides.length / 3);
+  const medianOf = (values: number[]): number => values.sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+  const lean = (edge: number[]): number => Math.abs(medianOf(sides.slice(0, third).map((y) => edge[y]!)) - medianOf(sides.slice(sides.length - third).map((y) => edge[y]!)));
+  if (third > 0 && Math.max(lean(left), lean(right)) <= UPRIGHT_MAX_LEAN_SHARE * width) {
+    const x0 = medianOf(sides.map((y) => left[y]!));
+    const x1 = medianOf(sides.map((y) => right[y]!)) + 1;
+    if (x1 > x0) return { x0: x0 / width, y0: sides[0]! / height, x1: x1 / width, y1: (sides[sides.length - 1]! + 1) / height };
+  }
   const x0 = Math.max(...sides.map((y) => left[y]!));
   const x1 = Math.min(...sides.map((y) => right[y]!)) + 1;
   if (x1 <= x0) return null;

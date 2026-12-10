@@ -44,6 +44,41 @@ describe('findPicturesOnGround', () => {
     expect(pictures?.[0]!.y).toBeLessThan(pictures![1]!.y);
   });
 
+  it('finds one picture with a band as pale as the paper across it, its dark edge running on past the band', () => {
+    const border = solid([50, 45, 40]);
+    const pictures = findPicturesOnGround(
+      page([...frame, { x: 80, y: 60, w: 240, h: 400, colour: border }, { x: 86, y: 66, w: 228, h: 388, colour: photo }, { x: 86, y: 200, w: 228, h: 60, colour: solid(PAPER) }]),
+    );
+    expect(pictures).toHaveLength(1);
+    const [picture] = pictures!;
+    expect(near(picture!.y, 60) && near(picture!.height, 400)).toBe(true);
+  });
+
+  it('finds a picture standing on the band along the foot of the page without the band', () => {
+    const band = { x: 20, y: 512, w: 360, h: 10, colour: solid(INK) };
+    const pictures = findPicturesOnGround(page([...frame, band, { x: 100, y: 300, w: 200, h: 214, colour: photo }]));
+    expect(pictures).toHaveLength(1);
+    const [picture] = pictures!;
+    expect(near(picture!.y, 300) && picture!.y + picture!.height <= 516).toBe(true);
+  });
+
+  it('finds a photo without the top of a framed card standing against its foot', () => {
+    const card = solid([200, 190, 170]);
+    const pictures = findPicturesOnGround(
+      page([
+        ...frame,
+        { x: 60, y: 60, w: 280, h: 200, colour: photo },
+        { x: 60, y: 260, w: 140, h: 40, colour: card },
+        { x: 60, y: 260, w: 3, h: 240, colour: solid(INK) },
+        { x: 197, y: 260, w: 3, h: 240, colour: solid(INK) },
+        { x: 60, y: 497, w: 140, h: 3, colour: solid(INK) },
+      ]),
+    );
+    expect(pictures).toHaveLength(1);
+    const [picture] = pictures!;
+    expect(near(picture!.y, 60) && picture!.y + picture!.height <= 272).toBe(true);
+  });
+
   it('leaves a page that is a picture to its edge', () => {
     expect(findPicturesOnGround(page([{ x: 0, y: 0, w: 400, h: 560, colour: photo }]))).toBeNull();
   });
@@ -88,6 +123,13 @@ describe('findDrawingsOnGround', () => {
     expect(drawings).toHaveLength(1);
     const [drawing] = drawings!;
     expect(near(drawing!.x, 80) && near(drawing!.y, 120) && near(drawing!.width, 240) && near(drawing!.height, 300)).toBe(true);
+  });
+
+  it('does not join two plans through a rule along the foot of the page', () => {
+    const rule = { x: 40, y: 456, w: 320, h: 4, colour: solid(INK) };
+    const drawings = findDrawingsOnGround(page([...frame, ...plan(50, 150, 140, 300), ...plan(210, 150, 140, 300), rule]));
+    expect(drawings).toHaveLength(2);
+    expect(drawings!.every((d) => d.y + d.height < 456)).toBe(true);
   });
 
   it('finds two plans that lie apart as two drawings, in reading order', () => {

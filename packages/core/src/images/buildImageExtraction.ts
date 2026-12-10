@@ -166,14 +166,15 @@ async function extractImages(
         return composeOverBox(pieces, frame.slice(1).reduce((r, b) => unionRect(r, b), frame[0]!));
       };
       const compositeOfPieces = async (u: ExtractionUnit): Promise<DecodedImage | null> => {
-        const pieces: { image: DecodedImage; box: Rect; index: number }[] = [];
+        const pieces: { image: DecodedImage; box: Rect; index: number; flipX?: boolean; flipY?: boolean }[] = [];
         for (const entry of u.memberEntries) {
           const occ = entry.occurrences.find((o) => o.page === pageNumber);
           const id = idOnThisPage(entry);
-          if (occ === undefined || id === null || occ.placement !== undefined) return null;
+          // A piece mirrored on the page is mirrored back; one turned is not laid together.
+          if (occ === undefined || id === null || occ.placement?.rotated === true) return null;
           const raw = await extractDirect(page, id, occ.bbox, renderer, { targetLongEdgePx, signal }, pageNumber);
           if (raw.source === 'region-render') return null;
-          pieces.push({ image: raw.image, box: occ.bbox, index: occ.index });
+          pieces.push({ image: raw.image, box: occ.bbox, index: occ.index, flipX: occ.placement?.flipX, flipY: occ.placement?.flipY });
         }
         return composeOverBox(pieces, u.bbox);
       };
@@ -302,6 +303,7 @@ async function extractImages(
         pageState,
         page,
         textBlockBoxesByPage,
+        headingBlockBoxesByPage,
         maskedObjIds,
         unitOfMembers,
         opts,
@@ -325,6 +327,7 @@ async function extractImages(
         piecedOrigin,
         compositeOfPieces,
         uprightOfTurnedPieces,
+        photoCuts,
         encoder,
         imageByItem,
         ownImageByItem,
@@ -353,7 +356,17 @@ async function extractImages(
     }
     // In a book strewn with props, they count among its ornaments of one colour; elsewhere a few props would make a group of drawings in one ink.
     const judged = prepared.filter((item) => ((item.classification === 'undecided' && item.holdsText !== true) || (bookOfProps && tossedPropItems.has(item))) && inkStyleByItem.has(item));
-    const styles = judged.map((item) => inkStyleByItem.get(item)!);
+    // How close each comes to its page's edge (share of the page's side): a pendant of a frame hangs from the margin.
+    const edgeGapOf = (item: (typeof judged)[number]): number | undefined => {
+      const placed = item.entry.occurrences[0];
+      const pageBox = placed === undefined ? undefined : pageBoxByPage.get(placed.page);
+      if (placed === undefined || pageBox === undefined) return undefined;
+      const w = pageBox.maxX - pageBox.minX;
+      const h = pageBox.maxY - pageBox.minY;
+      if (w <= 0 || h <= 0) return undefined;
+      return Math.max(0, Math.min((placed.bbox.minX - pageBox.minX) / w, (pageBox.maxX - placed.bbox.maxX) / w, (placed.bbox.minY - pageBox.minY) / h, (pageBox.maxY - placed.bbox.maxY) / h));
+    };
+    const styles = judged.map((item) => ({ ...inkStyleByItem.get(item)!, pageShare: item.entry.maxRelativeArea, edgeGap: edgeGapOf(item), page: item.entry.occurrences[0]?.page, box: item.entry.occurrences[0]?.bbox }));
     for (const i of findBookOrnaments(styles)) judged[i]!.classification = 'decoration';
     // The logos of the credits page (see `creditLogos.ts`): judged among the pictures still offered.
     const stillOffered = prepared.filter((item) => (item.classification === 'content' || item.classification === 'undecided') && item.entry.occurrences[0] !== undefined);

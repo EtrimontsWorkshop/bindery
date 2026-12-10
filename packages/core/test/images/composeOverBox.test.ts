@@ -30,4 +30,11 @@ describe('composeOverBox', () => {
     expect(pixel(out, 5, 5)[3]).toBe(255);
     expect(pixel(out, 15, 5)[3]).toBe(0);
   });
+
+  it('mirrors back a piece the page paints mirrored left to right', () => {
+    const image = { width: 2, height: 1, rgba: new Uint8ClampedArray([255, 0, 0, 255, 0, 0, 255, 255]) };
+    const out = composeOverBox([{ image, box: { minX: 0, minY: 0, maxX: 2, maxY: 1 }, index: 1, flipX: true }], { minX: 0, minY: 0, maxX: 2, maxY: 1 })!;
+    expect(pixel(out, 0, 0)).toEqual([0, 0, 255, 255]);
+    expect(pixel(out, 1, 0)).toEqual([255, 0, 0, 255]);
+  });
 });

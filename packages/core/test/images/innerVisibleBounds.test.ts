@@ -23,6 +23,16 @@ describe('innerVisibleBounds', () => {
     expect(b.y1).toBeCloseTo(0.9, 2);
   });
 
+  it('keeps the frame of a card standing upright whose rim is ornamented: its deepest notch is no side of it', () => {
+    // Its sides run straight at 4 and 96, notched 8 deep for a few rows here and there (the scrolls of its frame).
+    const notched = (y: number): boolean => y % 25 < 3;
+    const b = innerVisibleBounds(mask(100, (x, y) => y >= 2 && y < 98 && x >= (notched(y) ? 12 : 4) && x < (notched(y + 7) ? 88 : 96)))!;
+    expect(b.x0).toBeCloseTo(0.04, 2);
+    expect(b.x1).toBeCloseTo(0.96, 2);
+    expect(b.y0).toBeCloseTo(0.02, 2);
+    expect(b.y1).toBeCloseTo(0.98, 2);
+  });
+
   it('is null when nothing shows', () => {
     expect(innerVisibleBounds(mask(10, () => false))).toBeNull();
   });

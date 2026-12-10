@@ -11,6 +11,8 @@ import {
   computeUniformColorFraction,
   finalizeImages,
   isBookOfTextPanels,
+  placedOnPage,
+  placementOnPage,
   repeatedPanelLooks,
   type PreparedEntryForFinalize,
 } from '../../src/images/finalize.js';
@@ -591,5 +593,44 @@ describe('finalizeImages', () => {
     const r1 = finalizeImages([p], new Set());
     const r2 = finalizeImages([p], new Set());
     expect(JSON.stringify(r1)).toBe(JSON.stringify(r2));
+  });
+});
+
+describe('placedOnPage', () => {
+  it('gives the box of all the pieces of a picture put together from them, not the place of the piece that stands for it', async () => {
+    const piece = entry({ occurrences: [{ page: 3, bbox: { minX: 300, minY: 500, maxX: 450, maxY: 640 }, index: 2 }] });
+    const whole = { page: 3, bbox: { minX: 300, minY: 430, maxX: 520, maxY: 640 } };
+    const out = finalizeImages([await prepared(piece, image(10, 10, 128), { placement: whole })], new Set()).images[0]!;
+    expect(placedOnPage(out)).toEqual(whole);
+  });
+
+  it("falls back to the first placement of the picture's entry", async () => {
+    const out = finalizeImages([await prepared(entry(), image(10, 10, 128))], new Set()).images[0]!;
+    expect(placedOnPage(out)).toEqual({ page: 1, bbox: { minX: 0, minY: 0, maxX: 10, maxY: 10 }, index: 0 });
+  });
+});
+
+describe('placementOnPage', () => {
+  it('places a picture made of pieces at their joined box, and adds nothing where its entry is first placed already', () => {
+    const piece = entry({ occurrences: [{ page: 3, bbox: { minX: 300, minY: 500, maxX: 450, maxY: 640 }, index: 2 }] });
+    const joined = { minX: 300, minY: 430, maxX: 520, maxY: 640 };
+    expect(placementOnPage(piece, 3, joined)).toEqual({ page: 3, bbox: joined });
+    expect(placementOnPage(piece, 3, { minX: 300, minY: 500, maxX: 450, maxY: 640 })).toBeUndefined();
+  });
+
+  it('leaves a picture whose raster an earlier page shows already where it is first shown', () => {
+    const acrossSpread = entry({ occurrences: [{ page: 132, bbox: { minX: 530, minY: 40, maxX: 596, maxY: 500 }, index: 1 }] });
+    expect(placementOnPage(acrossSpread, 133, { minX: 0, minY: 40, maxX: 575, maxY: 500 })).toBeUndefined();
+  });
+});
+
+describe('placement of a picture shown again', () => {
+  it('lies where the page first shows it, not where a later copy of the same pixels is put together', async () => {
+    const img = image(10, 10, 128);
+    const later = entry({ objId: 'later', occurrences: [{ page: 2, bbox: { minX: 200, minY: 300, maxX: 400, maxY: 500 }, index: 1 }] });
+    const earlier = entry({ objId: 'earlier', occurrences: [{ page: 1, bbox: { minX: 210, minY: 340, maxX: 430, maxY: 560 }, index: 1 }] });
+    const out = finalizeImages([await prepared(later, img, { placement: { page: 2, bbox: { minX: 0, minY: 0, maxX: 610, maxY: 766 } } }), await prepared(earlier, img)], new Set()).images;
+    expect(out).toHaveLength(1);
+    expect(placedOnPage(out[0]!)).toMatchObject({ page: 1, bbox: { minX: 210, minY: 340, maxX: 430, maxY: 560 } });
   });
 });

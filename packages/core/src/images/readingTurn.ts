@@ -59,6 +59,52 @@ export function dominantTextAngle(region: Rect, texts: readonly DirectedText[] |
   return best !== null && best.weight >= MIN_DIRECTION_SHARE * total ? best.angle : null;
 }
 
+/** The page's text round a picture is looked for this share of the picture's shorter side beyond its edges (a caption set beside it). */
+const SIDEWAYS_PAGE_REACH = 0.5;
+/** ...and is set sideways when it runs this near to a quarter turn. */
+const SIDEWAYS_PAGE_MAX_OFF_DEG = 3;
+
+/**
+ * The direction of the page's text on and round `picture` (see `dominantTextAngle`) when the page is laid on its side there (that text runs a
+ * quarter turn up or down the page: a handout turned to fit the page, its caption set beside it); `null` otherwise.
+ */
+export function sidewaysPageAngle(picture: Rect, texts: readonly DirectedText[] | undefined): number | null {
+  const reach = SIDEWAYS_PAGE_REACH * Math.min(picture.maxX - picture.minX, picture.maxY - picture.minY);
+  const angle = dominantTextAngle({ minX: picture.minX - reach, minY: picture.minY - reach, maxX: picture.maxX + reach, maxY: picture.maxY + reach }, texts);
+  return angle !== null && Math.abs(Math.abs(angle) - 90) <= SIDEWAYS_PAGE_MAX_OFF_DEG ? angle : null;
+}
+
+/** The page's text on a picture runs upside down when it runs this near to a half turn. */
+const UPSIDE_DOWN_MAX_OFF_DEG = 3;
+
+/**
+ * The direction of the page's text on `picture` (see `dominantTextAngle`) when it runs upside down (a half turn: the top half of a card
+ * folded into a tent, printed the other way up, the name on its banner with it); `null` otherwise. The text is all that lies on the picture
+ * even in part (the banner of its name laid over its top edge) and the lines of its block, not the page's text set apart from it (the rest of
+ * the card, the other way up).
+ */
+export function upsideDownAngle(picture: Rect, texts: readonly DirectedText[] | undefined): number | null {
+  const all = texts ?? [];
+  const meets = (a: Rect, b: Rect, gap: number): boolean => a.minX - gap < b.maxX && a.maxX + gap > b.minX && a.minY - gap < b.maxY && a.maxY + gap > b.minY;
+  const on = all.filter((t) => meets(t, picture, 0));
+  // With the lines of the same block run on from it (the second line of the banner): a line within a line's height of one taken.
+  for (let grown = true; grown && on.length > 0; ) {
+    grown = false;
+    for (const t of all) {
+      if (on.includes(t)) continue;
+      const lineHeight = Math.min(t.maxX - t.minX, t.maxY - t.minY);
+      if (on.some((o) => meets(t, o, lineHeight))) {
+        on.push(t);
+        grown = true;
+      }
+    }
+  }
+  if (on.length === 0) return null;
+  const reach = on.reduce((r, t) => ({ minX: Math.min(r.minX, t.minX), minY: Math.min(r.minY, t.minY), maxX: Math.max(r.maxX, t.maxX), maxY: Math.max(r.maxY, t.maxY) }), picture);
+  const angle = dominantTextAngle(reach, on);
+  return angle !== null && 180 - Math.abs(angle) <= UPSIDE_DOWN_MAX_OFF_DEG ? angle : null;
+}
+
 /**
  * `image` turned so that text running at `angle` (degrees counterclockwise in page space) reads left to right; `null`
  * when it already does. A turn by quarter turns is exact; any other is resampled, onto a canvas large enough to hold

@@ -83,6 +83,13 @@ describe('pickUnitRepresentative', () => {
     expect(pickUnitRepresentative([entry('big', 0.2), watermark, photo].map(classified), new Set(['photo'])).entry.objId).toBe('big');
   });
 
+  it('a diagram blended into the page behind a masked handout of consequence gives way to the handout', () => {
+    const diagram: ImageEntry = { ...entry('diagram', 0.37), occurrences: [{ page: 1, bbox: box, index: 0, blended: true }] };
+    const handout = entry('handout', 0.23);
+    expect(pickUnitRepresentative([diagram, handout].map(classified), new Set(['handout'])).entry.objId).toBe('handout');
+    expect(pickUnitRepresentative([diagram, handout].map(classified), new Set()).entry.objId).toBe('diagram');
+  });
+
   it('keeps a translucent member that was judged content (an emblem with pieces laid over it)', () => {
     const emblem: ClassifiedImage = { entry: entry('emblem', 0.253, 0.2), classification: 'content', reason: 'Z2-moderate-area-no-mask-evidence', confidence: 0.5 };
     expect(pickUnitRepresentative([emblem, classified(photo)], new Set(['photo'])).entry.objId).toBe('emblem');

@@ -4,6 +4,7 @@ import type { Diagnostic } from '../text/types.js';
 import { classifyImages, confidenceForReason, LARGE_TRANSLUCENT_PANEL_REASON, EXTREME_ASPECT_RATIO_DECORATION_THRESHOLD, isTranslucentEverywhere, maxBleedOverhangPt } from './classify.js';
 import type { EncodedImage } from './encodeImage.js';
 import { findSpreadPairs } from './spreadPairs.js';
+import { joinLayersInOneWindow } from './layersInOneWindow.js';
 import { clipPathBBox } from '../inventory/clipPaths.js';
 import type { PreparedEntryForFinalize } from './finalize.js';
 import { computeMaskedObjIds } from './strategy.js';
@@ -20,7 +21,7 @@ const SPREAD_PIECE_EDGE_PT = 4;
 /** Pieces laid one over another share their sides within this many points, and meet: a gap or an overlap of this much at most, an overlap up to the next. */
 const SPREAD_PIECE_SIDE_PT = 2;
 const SPREAD_PIECE_MAX_OVERLAP_PT = 6;
-import { ASLANT_HALF_MIN_PAST_EDGE_PT, ASLANT_HALF_MIN_SHARED_HEIGHT, FORM_PAGE_ELEMENT_REASON, PIECED_PICTURE_REASON, PIECE_MIN_HEIGHT_OVERLAP, PIECE_MIN_WIDTH_GAIN, SPREAD_COMPANION_MIN_AREA, SPREAD_COMPANION_REASON, TINY_UNDECIDED_REASON, joinMosaicTiles, splitUnitsOfDistinctPictures, withLineDrawings } from './extractionJoins.js';
+import { ASLANT_HALF_MIN_PAST_EDGE_PT, ASLANT_HALF_MIN_SHARED_HEIGHT, PIECED_PICTURE_REASON, PIECE_MIN_HEIGHT_OVERLAP, PIECE_MIN_WIDTH_GAIN, SPREAD_COMPANION_MIN_AREA, SPREAD_COMPANION_REASON, joinMosaicTiles, mayBeTileOfPicture, splitUnitsOfDistinctPictures, withLineDrawings } from './extractionJoins.js';
 
 /**
  * The plan of an image extraction: everything decided from the inventory alone, before the first page is opened.
@@ -76,7 +77,7 @@ export function planExtraction(inventory: InventoryForImages, opts: BuildImageEx
 
   const candidates = classified.filter((c) => c.classification === 'content' || c.classification === 'undecided');
   const classifiedByEntry = new Map(classified.map((c) => [c.entry, c]));
-  const imageUnits = withLineDrawings(joinMosaicTiles(splitUnitsOfDistinctPictures(groupIntoUnits(candidates, pageBoxByPage, maskedObjIds, diagnostics), classifiedByEntry, maskedObjIds, textBlockBoxesByPage), classified.filter((c) => c.classification === 'content' || c.classification === 'undecided' || c.reason === FORM_PAGE_ELEMENT_REASON || c.reason === TINY_UNDECIDED_REASON), pageBoxByPage, textBlockBoxesByPage), inventory.lines ?? [], pageBoxByPage, opts.wordBoxesByPage, inventory.shapes ?? []);
+  const imageUnits = withLineDrawings(joinMosaicTiles(splitUnitsOfDistinctPictures(groupIntoUnits(candidates, pageBoxByPage, maskedObjIds, diagnostics), classifiedByEntry, maskedObjIds, textBlockBoxesByPage), classified.filter(mayBeTileOfPicture), pageBoxByPage, textBlockBoxesByPage), inventory.lines ?? [], pageBoxByPage, opts.wordBoxesByPage, inventory.shapes ?? []);
 
   const pagesWithAnyImage = new Set<number>();
   for (const entry of inventory.images) for (const occ of entry.occurrences) pagesWithAnyImage.add(occ.page);
@@ -163,7 +164,7 @@ export function planExtraction(inventory: InventoryForImages, opts: BuildImageEx
       confidence: confidenceForReason(EDGE_DOCUMENT_REASON),
       reason: EDGE_DOCUMENT_REASON,
     }));
-  const allUnits = [...imageUnits, ...edgeFigureUnits, ...edgeDocumentUnits, ...vectorOnlyUnits].sort((a, b) => {
+  const allUnits = joinLayersInOneWindow([...imageUnits, ...edgeFigureUnits, ...edgeDocumentUnits, ...vectorOnlyUnits], classified, pageBoxByPage).sort((a, b) => {
     if (a.page !== b.page) return a.page - b.page;
     return (a.representativeEntry?.objId ?? '￿').localeCompare(b.representativeEntry?.objId ?? '￿');
   });

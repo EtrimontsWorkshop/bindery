@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { areSeamedTiles, extendToEdgeOrnaments, isBackdropOfTextBesideRepresentative, isLongStrip, isFlushCardOfText, isPanelBehindFigure, isSmallCardOfText, isTextPanel, splitUnitsOfDistinctPictures, textCoverage, type ExtractionUnit } from '../../src/images/buildImageExtraction.js';
+import { meetEdgeToEdge } from '../../src/images/extractionPieces.js';
 import type { ClassifiedImage } from '../../src/images/classify.js';
 import type { ImageEntry } from '../../src/inventory/imageRegistry.js';
 import type { Rect } from '../../src/geometry.js';
@@ -120,6 +121,19 @@ describe('splitUnitsOfDistinctPictures', () => {
     const byEntry = new Map<ImageEntry, ClassifiedImage>([[BIG_A, classify(BIG_A)], [NOTE, classify(NOTE, 'undecided')]]);
     const result = splitUnitsOfDistinctPictures([unit], byEntry, maskedAll);
     expect(result.map((u) => u.classification)).toEqual(['content', 'undecided']);
+  });
+
+  it('keeps small pieces of one picture that meet edge to edge, together as large as a picture, as a picture of their own; not a lone small piece', () => {
+    const left = entry('left', { minX: 0, minY: 0, maxX: 250, maxY: 300 }, 0.2);
+    const right = entry('right', { minX: 300, minY: 0, maxX: 560, maxY: 300 }, 0.2);
+    // A portrait stored as three pieces, none of them 5% of the page, at densities of their own.
+    const body = entry('body', { minX: 300, minY: 500, maxX: 450, maxY: 640 }, 0.04);
+    const fist = entry('fist', { minX: 450, minY: 430, maxX: 520, maxY: 640 }, 0.03);
+    const foot = entry('foot', { minX: 300, minY: 430, maxX: 450, maxY: 500 }, 0.02);
+    const speck = entry('speck', { minX: 50, minY: 600, maxX: 120, maxY: 700 }, 0.03);
+    const all = [left, right, body, fist, foot, speck];
+    const result = splitUnitsOfDistinctPictures([unitOf(all, left)], classified(all), new Set());
+    expect(result.map((u) => u.memberEntries.map((m) => m.objId).sort().join(',')).sort()).toEqual(['body,fist,foot', 'left', 'right']);
   });
 
   it('passes a unit with a single member through', () => {
@@ -380,6 +394,28 @@ describe('splitUnitsOfDistinctPictures: tiles of one picture', () => {
     expect(splitUnitsOfDistinctPictures([unitOf([a, b, c], a)], classified, new Set())).toHaveLength(1);
   });
 
+  it('tells a picture cut into a grid laid over the page from the grid of the page under it, the two overlapping at a strip of the ground', () => {
+    // The page's paper: a column of two tiles at 4.6 px/pt; a plant over it, two tiles at 5.4 px/pt, reaching 23 pt into the column (11% of a tile).
+    const box = (objId: string, minX: number, minY: number, maxX: number, maxY: number, density: number): ImageEntry => ({
+      ...entry(objId, { minX, minY, maxX, maxY }, 0.07),
+      intrinsicWidth: Math.round((maxX - minX) * density),
+      intrinsicHeight: Math.round((maxY - minY) * density),
+    });
+    const paper = [box('paperTop', 0, 348, 96, 766, 4.6), box('paperFoot', 0, 0, 96, 348, 4.6)];
+    const plant = [box('plantTop', 73, 566, 280, 702, 5.4), box('plantFoot', 73, 430, 280, 566, 5.4)];
+    const all = [...paper, ...plant];
+    const classified = new Map(all.map((m) => [m, classify(m, 'undecided')]));
+    const result = splitUnitsOfDistinctPictures([unitOf(all, paper[0]!)], classified, new Set());
+    expect(result.map((u) => u.memberEntries.map((m) => m.objId).sort())).toEqual([['paperFoot', 'paperTop'], ['plantFoot', 'plantTop']]);
+  });
+
+  it('keeps two grids at one pixel density together where they overlap', () => {
+    const box = (objId: string, minX: number, minY: number, maxX: number, maxY: number): ImageEntry => ({ ...entry(objId, { minX, minY, maxX, maxY }, 0.07), intrinsicWidth: Math.round((maxX - minX) * 4.6), intrinsicHeight: Math.round((maxY - minY) * 4.6) });
+    const all = [box('aTop', 0, 348, 96, 766), box('aFoot', 0, 0, 96, 348), box('bTop', 73, 566, 280, 702), box('bFoot', 73, 430, 280, 566)];
+    const classified = new Map(all.map((m) => [m, classify(m, 'undecided')]));
+    expect(splitUnitsOfDistinctPictures([unitOf(all, all[0]!)], classified, new Set())).toHaveLength(1);
+  });
+
   it('still tells apart neighbors that touch but were made at another resolution', () => {
     const [a, b] = [tile('tileA', 0, 200.2), tile('tileB', 199.9, 400.2, 6)];
     const classified = new Map([a, b].map((m) => [m, classify(m, 'undecided')]));
@@ -431,5 +467,14 @@ describe('splitUnitsOfDistinctPictures: the same picture painted twice', () => {
     const units = splitUnitsOfDistinctPictures([unitOf([figure, card], figure)], classified, new Set(), text);
     expect(units.map((u) => u.representativeEntry?.objId)).toEqual(['figure']);
     expect(units[0]!.memberEntries.map((m) => m.objId)).toEqual(['figure']);
+  });
+});
+
+describe('meetEdgeToEdge', () => {
+  it('holds for boxes side by side or one over the other along nearly all of the shorter side, not for boxes apart or barely touching', () => {
+    expect(meetEdgeToEdge({ minX: 0, minY: 0, maxX: 100, maxY: 100 }, { minX: 100.5, minY: 0, maxX: 150, maxY: 100 })).toBe(true);
+    expect(meetEdgeToEdge({ minX: 0, minY: 0, maxX: 100, maxY: 50 }, { minX: 0, minY: 50, maxX: 100, maxY: 200 })).toBe(true);
+    expect(meetEdgeToEdge({ minX: 0, minY: 0, maxX: 100, maxY: 100 }, { minX: 110, minY: 0, maxX: 150, maxY: 100 })).toBe(false);
+    expect(meetEdgeToEdge({ minX: 0, minY: 0, maxX: 100, maxY: 100 }, { minX: 100, minY: 80, maxX: 150, maxY: 180 })).toBe(false);
   });
 });

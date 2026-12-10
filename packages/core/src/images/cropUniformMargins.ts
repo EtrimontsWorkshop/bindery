@@ -1,3 +1,4 @@
+import type { Rect } from '../geometry.js';
 import type { DecodedImage } from './normalizeDecodedImage.js';
 
 /**
@@ -396,4 +397,149 @@ export function darkSurroundBounds(image: DecodedImage): PixelBounds | null {
   if (sides.filter((side) => side.paper > 0).length < SURROUND_MIN_SIDES) return null;
   const [top, bottom, left, right] = sides.map((side) => side.edge) as [number, number, number, number];
   return { x: left, y: top, width: width - left - right, height: height - top - bottom };
+}
+
+/** A picture laid over this share at least of a side of another, from that side's edge, covers that side. */
+const COVERED_SIDE_MIN_SPAN = 0.9;
+/** A line of a picture is blank when light (mean luminance) and plain (luminance spread) at most so, its outermost share at each end left out (a print's frame). */
+const COVERED_BLANK_MIN_MEAN = 200;
+const COVERED_BLANK_MAX_STDDEV = 15;
+const COVERED_LINE_END_SHARE = 0.05;
+/** The blank lines from the covered edge inwards make this share of the covered part at least, and what is left this share of the picture. */
+const COVERED_MIN_BLANK_SHARE = 0.5;
+const COVERED_MIN_KEPT = 0.3;
+
+/**
+ * A photo print whose blank part the page covers with another picture laid over it (two prints, one over the lower half of the other, which is
+ * white there): `image` (the picture as the page shows it over `box`, y up) without that part. `covers` are the boxes of the pictures painted
+ * over it. On a side that one of them covers all along, the lines of the picture from that edge inwards that are blank are cut off, when they
+ * make most of the covered part. `null` when no side is so cut.
+ */
+export function withoutBlankUnderCover(image: DecodedImage, box: Rect, covers: readonly Rect[]): DecodedImage | null {
+  const bw = box.maxX - box.minX;
+  const bh = box.maxY - box.minY;
+  if (bw <= 0 || bh <= 0) return null;
+  const { width: W, height: H, rgba } = image;
+  // Whether the row (or column) `i` is blank.
+  const blank = (horizontal: boolean, i: number): boolean => {
+    const len = horizontal ? W : H;
+    const from = Math.floor(COVERED_LINE_END_SHARE * len);
+    let n = 0;
+    let sum = 0;
+    let sumSq = 0;
+    for (let a = from; a < len - from; a++) {
+      const at = ((horizontal ? i * W + a : a * W + i) * 4);
+      if (rgba[at + 3]! < 128) continue;
+      const l = 0.299 * rgba[at]! + 0.587 * rgba[at + 1]! + 0.114 * rgba[at + 2]!;
+      n++;
+      sum += l;
+      sumSq += l * l;
+    }
+    if (n === 0) return true;
+    const mean = sum / n;
+    return mean >= COVERED_BLANK_MIN_MEAN && Math.sqrt(Math.max(0, sumSq / n - mean * mean)) <= COVERED_BLANK_MAX_STDDEV;
+  };
+  // From the covered edge inwards, the blank lines (the outermost few, a print's frame, passed over): where the picture's own content begins.
+  const blankTo = (horizontal: boolean, edge: number, dir: 1 | -1, covered: number): number | null => {
+    const skip = Math.floor(COVERED_LINE_END_SHARE * covered);
+    let i = edge + dir * skip;
+    while (dir === 1 ? i < edge + covered : i > edge - covered) {
+      if (!blank(horizontal, i)) break;
+      i += dir;
+    }
+    return Math.abs(i - edge) >= COVERED_MIN_BLANK_SHARE * covered ? i : null;
+  };
+  const keep = { x0: 0, y0: 0, x1: W, y1: H };
+  for (const c of covers) {
+    const spanX = (Math.min(c.maxX, box.maxX) - Math.max(c.minX, box.minX)) / bw;
+    const spanY = (Math.min(c.maxY, box.maxY) - Math.max(c.minY, box.minY)) / bh;
+    // Over the bottom (page y up: from minY), the top, the left or the right, across that side all the way.
+    if (spanX >= COVERED_SIDE_MIN_SPAN && c.minY <= box.minY && c.maxY > box.minY && c.maxY < box.maxY) {
+      const to = blankTo(true, H - 1, -1, Math.round(((c.maxY - box.minY) / bh) * H));
+      if (to !== null) keep.y1 = Math.min(keep.y1, to + 1);
+    }
+    if (spanX >= COVERED_SIDE_MIN_SPAN && c.maxY >= box.maxY && c.minY < box.maxY && c.minY > box.minY) {
+      const to = blankTo(true, 0, 1, Math.round(((box.maxY - c.minY) / bh) * H));
+      if (to !== null) keep.y0 = Math.max(keep.y0, to);
+    }
+    if (spanY >= COVERED_SIDE_MIN_SPAN && c.minX <= box.minX && c.maxX > box.minX && c.maxX < box.maxX) {
+      const to = blankTo(false, 0, 1, Math.round(((c.maxX - box.minX) / bw) * W));
+      if (to !== null) keep.x0 = Math.max(keep.x0, to);
+    }
+    if (spanY >= COVERED_SIDE_MIN_SPAN && c.maxX >= box.maxX && c.minX < box.maxX && c.minX > box.minX) {
+      const to = blankTo(false, W - 1, -1, Math.round(((box.maxX - c.minX) / bw) * W));
+      if (to !== null) keep.x1 = Math.min(keep.x1, to + 1);
+    }
+  }
+  if (keep.x0 === 0 && keep.y0 === 0 && keep.x1 === W && keep.y1 === H) return null;
+  if (keep.x1 <= keep.x0 || keep.y1 <= keep.y0 || (keep.x1 - keep.x0) * (keep.y1 - keep.y0) < COVERED_MIN_KEPT * W * H) return null;
+  return cropDecodedImage(image, { x: keep.x0, y: keep.y0, width: keep.x1 - keep.x0, height: keep.y1 - keep.y0 });
+}
+
+/** A pixel of a chapter's title band is black: below this luminance. */
+export const TITLE_BAND_MAX_LUMINANCE = 30;
+/** A row of the band is this share black at least. */
+export const TITLE_BAND_ROW_MIN_BLACK = 0.7;
+/** The title lies in this lower share of the picture at most, and the picture keeps this share of its height at least. */
+export const TITLE_BAND_MAX_DEPTH = 0.45;
+/** Within the band, rows that are not black (the thin rules and the emblem over the title) run for this share of the picture's height at most. */
+export const TITLE_BAND_MAX_GAP = 0.02;
+/** A row of the band's flat core (the solid fill the title is set on) is this share black at least... */
+export const TITLE_BAND_FLAT_MIN_BLACK = 0.98;
+/** ...and its luminance spreads this much at most (a dark picture's foot, black too, keeps its texture). */
+export const TITLE_BAND_FLAT_MAX_SPREAD = 4;
+/** The band ends in a torn edge on the paper: the picture's last row is this share paper at least (light, or see-through)... */
+export const TITLE_BAND_FOOT_MIN_PAPER = 0.8;
+/** ...a pixel being paper from this luminance. */
+export const TITLE_BAND_PAPER_MIN_LUMINANCE = 150;
+
+/**
+ * `image` without the black band of a chapter's title at its foot (an opening picture over the band the title is set on, its torn edge on the
+ * paper below): the rows from the top of the band down, the band found from the title's rows (`titleTop`, `titleBottom`, from the top of the
+ * image) up to the last row that is mostly black. `null` when the title does not lie on such a band in the lower part of the picture.
+ */
+export function withoutTitleBandAtFoot(image: DecodedImage, titleTop: number, titleBottom: number): DecodedImage | null {
+  const { width: W, height: H, rgba } = image;
+  if (titleTop < (1 - TITLE_BAND_MAX_DEPTH) * H || titleBottom <= titleTop || titleTop >= H) return null;
+  // A dark picture running to its foot (a spread's night scene with a title over it) is no band on the paper.
+  let paper = 0;
+  for (let x = 0; x < W; x++) {
+    const i = ((H - 1) * W + x) * 4;
+    if (rgba[i + 3]! < 128 || 0.299 * rgba[i]! + 0.587 * rgba[i + 1]! + 0.114 * rgba[i + 2]! >= TITLE_BAND_PAPER_MIN_LUMINANCE) paper++;
+  }
+  if (paper < TITLE_BAND_FOOT_MIN_PAPER * W) return null;
+  const rowStats = (y: number): { black: number; spread: number } => {
+    let black = 0;
+    let sum = 0;
+    let sumSq = 0;
+    for (let x = 0; x < W; x++) {
+      const i = (y * W + x) * 4;
+      const luminance = 0.299 * rgba[i]! + 0.587 * rgba[i + 1]! + 0.114 * rgba[i + 2]!;
+      if (rgba[i + 3]! >= 128 && luminance < TITLE_BAND_MAX_LUMINANCE) black++;
+      sum += luminance;
+      sumSq += luminance * luminance;
+    }
+    const mean = sum / W;
+    return { black: black / W, spread: Math.sqrt(Math.max(0, sumSq / W - mean * mean)) };
+  };
+  const flatRow = (y: number): boolean => {
+    const { black, spread } = rowStats(y);
+    return black >= TITLE_BAND_FLAT_MIN_BLACK && spread <= TITLE_BAND_FLAT_MAX_SPREAD;
+  };
+  // The title is set on the band's solid fill: going up from it the rows are flat black, but for the thin rules and the emblem over the title
+  // (a gap of a few rows).
+  const maxGap = Math.max(3, Math.round(TITLE_BAND_MAX_GAP * H));
+  let top = -1;
+  let gap = 0;
+  for (let y = Math.floor(titleTop) - 1; y >= 0 && gap <= maxGap; y--) {
+    if (flatRow(y)) {
+      top = y;
+      gap = 0;
+    } else gap++;
+  }
+  if (top < 0 || Math.floor(titleTop) - top < maxGap) return null;
+  // Over the fill the picture fades into the band: rows still mostly black belong to it.
+  while (top > 0 && rowStats(top - 1).black >= TITLE_BAND_ROW_MIN_BLACK) top--;
+  if (top < (1 - TITLE_BAND_MAX_DEPTH) * H * 0.5) return null;
+  return cropDecodedImage(image, { x: 0, y: 0, width: W, height: top });
 }

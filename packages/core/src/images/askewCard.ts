@@ -1,15 +1,17 @@
 import type { Matrix, Rect } from '../geometry.js';
 import type { ClipInfo } from '../inventory/clipPaths.js';
+import type { DecodedImage } from './normalizeDecodedImage.js';
 import type { RotatedPdfRegion } from './renderRotatedRegion.js';
 
 /**
  * A card that the page lays a few degrees askew (a sheet of paper turned on the page, a shadow under it) is shown, when it is rendered with
  * what the page draws on it, as its own turned rectangle straightened: the upright box around it takes in wedges of the page at its corners
  * (the edge of a chapter's tab, a line of the column beside it) and shows the card askew. A turn below this many degrees is upright already;
- * one above this is no card lying askew but a picture set on its corner (a quarter turn is a picture stored sideways, see `quarterTurns`).
+ * one above this is no card lying askew but a picture set on its corner, a diamond (a quarter turn is a picture stored sideways, see
+ * `quarterTurns`). A photo tossed onto a board may lie turned nearly as far as that, and is still a card.
  */
 export const ASKEW_CARD_MIN_TILT_DEG = 0.3;
-export const ASKEW_CARD_MAX_TILT_DEG = 20;
+export const ASKEW_CARD_MAX_TILT_DEG = 44;
 /** The sides of the painted raster are at a right angle to one another within this many degrees (a raster sheared is no card). */
 const RIGHT_ANGLE_TOLERANCE_DEG = 1;
 /** The rectangle rendered is the raster's own, this share of each side taken off at each edge (its outermost pixels, the paper's torn edge, show the page beside them). */
@@ -138,4 +140,50 @@ export function envelopeOf(rect: RotatedPdfRegion): Rect {
   const halfW = (rect.width * cos + rect.height * sin) / 2;
   const halfH = (rect.width * sin + rect.height * cos) / 2;
   return { minX: rect.centerX - halfW, minY: rect.centerY - halfH, maxX: rect.centerX + halfW, maxY: rect.centerY + halfH };
+}
+
+/** Where a point of the page falls in a raster painted by `ctm` (the unit square onto the page): its column and row, or null off it. */
+function rasterPointOf(ctm: Matrix, width: number, height: number): (x: number, y: number) => { col: number; row: number } | null {
+  const [a, b, c, d, e, f] = ctm;
+  const det = a * d - b * c;
+  return (x, y) => {
+    if (det === 0) return null;
+    const u = (d * (x - e) - c * (y - f)) / det;
+    const v = (-b * (x - e) + a * (y - f)) / det;
+    const col = Math.floor(u * width);
+    const row = Math.floor((1 - v) * height);
+    return col < 0 || row < 0 || col >= width || row >= height ? null : { col, row };
+  };
+}
+
+/** Whether the raster painted by `ctm` shows at the page's point: opaque there (its alpha half or more). */
+export function rasterShowsAt(raster: DecodedImage, ctm: Matrix): (x: number, y: number) => boolean {
+  const at = rasterPointOf(ctm, raster.width, raster.height);
+  return (x, y) => {
+    const p = at(x, y);
+    return p !== null && raster.rgba[(p.row * raster.width + p.col) * 4 + 3]! >= 128;
+  };
+}
+
+/**
+ * The straightened render of a card laid askew (`rect`, see `renderRotatedRegion`) with what lies beyond the card's own raster (painted by
+ * `ctm`, transparent round its torn edges) made transparent: the corners of the pictures under it, its shadow, the page's paper. The share of
+ * the render cleared comes with it.
+ */
+export function clearBeyondCard(image: DecodedImage, rect: RotatedPdfRegion, raster: DecodedImage, ctm: Matrix): { image: DecodedImage; cleared: number } {
+  const shows = rasterShowsAt(raster, ctm);
+  const cos = Math.cos(rect.rotationRad);
+  const sin = Math.sin(rect.rotationRad);
+  const rgba = new Uint8ClampedArray(image.rgba);
+  let cleared = 0;
+  for (let j = 0; j < image.height; j++) {
+    for (let i = 0; i < image.width; i++) {
+      const lx = ((i + 0.5) / image.width - 0.5) * rect.width;
+      const ly = (0.5 - (j + 0.5) / image.height) * rect.height;
+      if (shows(rect.centerX + lx * cos - ly * sin, rect.centerY + lx * sin + ly * cos)) continue;
+      rgba[(j * image.width + i) * 4 + 3] = 0;
+      cleared++;
+    }
+  }
+  return { image: { width: image.width, height: image.height, rgba }, cleared: cleared / Math.max(1, image.width * image.height) };
 }

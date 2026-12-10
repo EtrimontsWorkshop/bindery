@@ -1,3 +1,4 @@
+import type { CardQuad } from './cardsOnGround.js';
 import type { DecodedImage } from './normalizeDecodedImage.js';
 import { measureRasterText } from './rasterText.js';
 
@@ -34,6 +35,11 @@ const REST_MIN_LINES = 20;
 const REST_MIN_LIGHT_SHARE = 0.85;
 const REST_MAX_HEIGHT_VARIATION = 0.27;
 const REST_MAX_COLOUR_SHARE = 0.1;
+/** A photograph laid askew: its turn looked for this many degrees either way, in steps of this many, a turn of this many at least; the box of its cells leaves out this share of them at each end. */
+const ASKEW_MAX_TILT_DEG = 15;
+const ASKEW_TILT_STEP_DEG = 0.25;
+const ASKEW_MIN_TILT_DEG = 0.75;
+const ASKEW_BOX_TRIM = 0.005;
 
 /** A box in the raster's pixels. */
 export interface PixelBox {
@@ -41,6 +47,8 @@ export interface PixelBox {
   y: number;
   width: number;
   height: number;
+  /** The photograph's own corners when it lies askew (its turned outline, to be cut out straight), in the raster's pixels. */
+  quad?: CardQuad;
 }
 
 /** Mean of each cell's square neighbourhood of radius `r` (integral image). */
@@ -109,7 +117,7 @@ export function findPhotoInDocument(image: DecodedImage): PixelBox | null {
   // The largest patch of picture cells that is shaped like a photograph.
   const seen = new Uint8Array(W * H);
   const stack: number[] = [];
-  let best: { minX: number; minY: number; maxX: number; maxY: number; area: number } | null = null;
+  let best: { minX: number; minY: number; maxX: number; maxY: number; area: number; cells: number[] } | null = null;
   for (let start = 0; start < W * H; start++) {
     if (!picture[start] || seen[start]) continue;
     let minX = W;
@@ -120,10 +128,12 @@ export function findPhotoInDocument(image: DecodedImage): PixelBox | null {
     let inked = 0;
     let sum = 0;
     let sumSq = 0;
+    const cells: number[] = [];
     seen[start] = 1;
     stack.push(start);
     while (stack.length > 0) {
       const p = stack.pop()!;
+      cells.push(p);
       const x = p % W;
       const y = (p - x) / W;
       area++;
@@ -148,7 +158,7 @@ export function findPhotoInDocument(image: DecodedImage): PixelBox | null {
     const mean = inked > 0 ? sum / inked : 0;
     const spread = inked > 0 ? Math.sqrt(Math.max(0, sumSq / inked - mean * mean)) : 0;
     if (share < PHOTO_MIN_SHARE || share > PHOTO_MAX_SHARE || w < PHOTO_MIN_SIDE_SHARE * W || h < PHOTO_MIN_SIDE_SHARE * H || area < PHOTO_MIN_FILL * w * h || spread < PHOTO_MIN_SPREAD) continue;
-    if (best === null || area > best.area) best = { minX, minY, maxX, maxY, area };
+    if (best === null || area > best.area) best = { minX, minY, maxX, maxY, area, cells };
   }
   if (best === null) return null;
 
@@ -166,5 +176,62 @@ export function findPhotoInDocument(image: DecodedImage): PixelBox | null {
   for (let y = box.y; y < box.y + box.height; y++) rest.rgba.fill(255, (y * image.width + box.x) * 4, (y * image.width + box.x + box.width) * 4);
   const m = measureRasterText(rest);
   const isDocument = m.lines >= REST_MIN_LINES && m.lightShare >= REST_MIN_LIGHT_SHARE && m.letterHeightVariation <= REST_MAX_HEIGHT_VARIATION && m.colourShare <= REST_MAX_COLOUR_SHARE;
-  return isDocument ? box : null;
+  if (!isDocument) return null;
+  const quad = askewOutline(best.cells, lum, sat, W, H, image.width / W, image.height / H);
+  return quad === null ? box : { ...box, quad };
+}
+
+/**
+ * The turned outline of a photograph laid askew: the box that fits its own dark or coloured cells (not the blur's halo round them) the
+ * tightest, over turns of a few degrees either way; `null` when that box is upright.
+ */
+function askewOutline(cells: readonly number[], lum: Float32Array, sat: Float32Array, W: number, H: number, sx: number, sy: number): CardQuad | null {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const p of cells) {
+    if (lum[p]! >= PICTURE_MAX_LUMINANCE && sat[p]! <= PICTURE_MIN_SATURATION) continue;
+    xs.push((p % W) + 0.5);
+    ys.push(Math.floor(p / W) + 0.5);
+  }
+  const n = xs.length;
+  if (n < 50) return null;
+  const k = Math.floor(ASKEW_BOX_TRIM * n);
+  let best: { deg: number; u0: number; u1: number; v0: number; v1: number } | null = null;
+  for (let deg = -ASKEW_MAX_TILT_DEG; deg <= ASKEW_MAX_TILT_DEG + 1e-9; deg += ASKEW_TILT_STEP_DEG) {
+    const t = (deg * Math.PI) / 180;
+    const us = xs.map((x, i) => x * Math.cos(t) + ys[i]! * Math.sin(t)).sort((a, b) => a - b);
+    const vs = xs.map((x, i) => -x * Math.sin(t) + ys[i]! * Math.cos(t)).sort((a, b) => a - b);
+    const box = { deg, u0: us[k]!, u1: us[n - 1 - k]!, v0: vs[k]!, v1: vs[n - 1 - k]! };
+    if (best === null || (box.u1 - box.u0) * (box.v1 - box.v0) < (best.u1 - best.u0) * (best.v1 - best.v0) - 1e-9) best = box;
+  }
+  if (best === null || Math.abs(best.deg) < ASKEW_MIN_TILT_DEG) return null;
+  const t = (best.deg * Math.PI) / 180;
+  const back = (u: number, v: number) => ({ x: (u * Math.cos(t) - v * Math.sin(t)) * sx, y: (u * Math.sin(t) + v * Math.cos(t)) * sy });
+  // Taken in by a cell on each side: the cells along the edge are part photograph, part what lies round it.
+  let { u0, u1, v0, v1 } = { u0: best.u0 + 1, u1: best.u1 - 1, v0: best.v0 + 1, v1: best.v1 - 1 };
+  // A photograph running off the raster is cut along its edge: each corner beyond it pulled in by the side that crosses the edge there.
+  const xOf = (u: number, v: number): number => u * Math.cos(t) - v * Math.sin(t);
+  const yOf = (u: number, v: number): number => u * Math.sin(t) + v * Math.cos(t);
+  for (let guard = 0; guard < W + H; guard++) {
+    let moved = false;
+    for (const [atU, atV] of [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ] as const) {
+      const x = xOf(atU === 0 ? u0 : u1, atV === 0 ? v0 : v1);
+      const y = yOf(atU === 0 ? u0 : u1, atV === 0 ? v0 : v1);
+      if (x >= 0 && y >= 0 && x <= W && y <= H) continue;
+      moved = true;
+      if (x < 0 || x > W) {
+        if (atU === 0) u0 += 0.25;
+        else u1 -= 0.25;
+      } else if (atV === 0) v0 += 0.25;
+      else v1 -= 0.25;
+    }
+    if (!moved) break;
+  }
+  if (u1 <= u0 || v1 <= v0) return null;
+  return { corners: [back(u0, v0), back(u1, v0), back(u1, v1), back(u0, v1)] };
 }

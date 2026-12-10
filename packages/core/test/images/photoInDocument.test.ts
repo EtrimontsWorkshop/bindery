@@ -36,6 +36,36 @@ describe('findPhotoInDocument', () => {
     expect(Math.abs(box.height - 350)).toBeLessThan(60);
   });
 
+  it('gives the turned outline of a photograph laid askew, a strip of tape over its corner, and none for one laid upright', () => {
+    const page = document();
+    // A photograph 300 x 360 turned by 6 degrees about (650, 780), a cream strip of tape over its top left corner.
+    const t = (6 * Math.PI) / 180;
+    for (let y = 500; y < 1060; y++) {
+      for (let x = 400; x < 900; x++) {
+        const u = (x - 650) * Math.cos(t) + (y - 780) * Math.sin(t);
+        const v = -(x - 650) * Math.sin(t) + (y - 780) * Math.cos(t);
+        if (Math.abs(u) > 150 || Math.abs(v) > 180) continue;
+        const i = (y * W + x) * 4;
+        const tape = Math.abs(u + 150) < 40 && Math.abs(v + 180) < 25;
+        const tone = photoTones(x, y);
+        page.rgba.set(tape ? [232, 214, 170] : [tone, tone, tone], i);
+      }
+    }
+    const found = findPhotoInDocument(page)!;
+    expect(found).not.toBeNull();
+    expect(found.quad).toBeDefined();
+    const [tl, tr, , bl] = found.quad!.corners;
+    // Turned as the photograph is, about as large, within a cell or two of the grid.
+    expect((Math.atan2(tr.y - tl.y, tr.x - tl.x) * 180) / Math.PI).toBeCloseTo(6, 0);
+    expect(Math.hypot(tr.x - tl.x, tr.y - tl.y)).toBeGreaterThan(270);
+    expect(Math.hypot(tr.x - tl.x, tr.y - tl.y)).toBeLessThanOrEqual(305);
+    expect(Math.hypot(bl.x - tl.x, bl.y - tl.y)).toBeGreaterThan(330);
+    expect(Math.hypot(bl.x - tl.x, bl.y - tl.y)).toBeLessThanOrEqual(365);
+    const upright = document();
+    paint(upright, 500, 600, 300, 350, photoTones);
+    expect(findPhotoInDocument(upright)!.quad).toBeUndefined();
+  });
+
   it('finds none in a page of documents alone, nor in a flat black bar (a redaction)', () => {
     expect(findPhotoInDocument(document())).toBeNull();
     const redacted = document();

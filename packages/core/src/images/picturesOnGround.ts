@@ -62,8 +62,16 @@ const PICTURE_MIN_RAW_FILL = 0.4;
 const PICTURE_MIN_EDGE_MARGIN_SHARE = 0.025;
 /** A row or column at a picture's edge belongs to it while this share of it is not ground. */
 const EDGE_ROW_MIN_FILL = 0.5;
+/** A row past a picture's edge filled along this share of the raster outside the picture at least is a line of the frame, not the picture's own. */
+const FRAME_LINE_MIN_OUTSIDE_FILL = 0.5;
+/** A row of a picture this full is of its body; what lies under its last such row, mostly bare, and runs on below the picture for this share of the raster's height is something else. */
+const FULL_ROW_MIN_FILL = 0.9;
+const RUNS_ON_BELOW_MIN_SHARE = 0.04;
 /** The pictures found cover this share of the raster at most together; more, and the page is a picture with a margin already offered well enough. */
 const PICTURES_MAX_TOTAL_SHARE = 0.9;
+/** Two regions have the same side when it lies within this share of the short edge; that side runs on across the gap between them when it does along this share of the gap. */
+const SAME_SIDE_SHARE = 0.01;
+const SIDE_RUNS_ON_MIN_SHARE = 0.8;
 /** More regions than this is a page of pieces (a form, a collage of labels), not a few pictures. */
 const PICTURES_MAX_COUNT = 6;
 
@@ -252,6 +260,41 @@ export function findPicturesOnGround(image: DecodedImage): PixelRect[] | null {
     }
   }
 
+  // Regions one above the other (or side by side) with the same sides, whose sides run on across the gap between them, are
+  // one picture with a pale band across it (light between columns, a sky): two pictures in a column have the paper between them.
+  const sideTolerance = Math.max(1, Math.round(Math.min(gw, gh) * SAME_SIDE_SHARE));
+  const sideRunsOn = (at: (along: number, depth: number) => number, from: number, to: number): boolean => {
+    let runs = 0;
+    for (let along = from; along <= to; along++) {
+      let found = false;
+      for (let depth = -sideTolerance; depth <= sideTolerance && !found; depth++) if (at(along, depth)) found = true;
+      if (found) runs++;
+    }
+    return to < from || runs >= SIDE_RUNS_ON_MIN_SHARE * (to - from + 1);
+  };
+  const cellOf = (x: number, y: number): number => (x >= 0 && y >= 0 && x < gw && y < gh ? raw[y * gw + x]! : 0);
+  let joined = true;
+  while (joined) {
+    joined = false;
+    for (let a = 0; a < regions.length && !joined; a++) {
+      for (let b = 0; b < regions.length && !joined; b++) {
+        const ra = regions[a]!;
+        const rb = regions[b]!;
+        if (a === b) continue;
+        const stacked = rb.minY > ra.maxY && Math.abs(ra.minX - rb.minX) <= sideTolerance && Math.abs(ra.maxX - rb.maxX) <= sideTolerance;
+        const besides = rb.minX > ra.maxX && Math.abs(ra.minY - rb.minY) <= sideTolerance && Math.abs(ra.maxY - rb.maxY) <= sideTolerance;
+        const continues = stacked
+          ? sideRunsOn((y, d) => cellOf(Math.min(ra.minX, rb.minX) + d, y), ra.maxY + 1, rb.minY - 1) && sideRunsOn((y, d) => cellOf(Math.max(ra.maxX, rb.maxX) + d, y), ra.maxY + 1, rb.minY - 1)
+          : besides && sideRunsOn((x, d) => cellOf(x, Math.min(ra.minY, rb.minY) + d), ra.maxX + 1, rb.minX - 1) && sideRunsOn((x, d) => cellOf(x, Math.max(ra.maxY, rb.maxY) + d), ra.maxX + 1, rb.minX - 1);
+        if (continues) {
+          regions[a] = { minX: Math.min(ra.minX, rb.minX), minY: Math.min(ra.minY, rb.minY), maxX: Math.max(ra.maxX, rb.maxX), maxY: Math.max(ra.maxY, rb.maxY) };
+          regions.splice(b, 1);
+          joined = true;
+        }
+      }
+    }
+  }
+
   const fillOf = (r: { minX: number; minY: number; maxX: number; maxY: number }): number => {
     let filled = 0;
     for (let y = r.minY; y <= r.maxY; y++) for (let x = r.minX; x <= r.maxX; x++) if (closed[y * gw + x]) filled++;
@@ -278,18 +321,54 @@ export function findPicturesOnGround(image: DecodedImage): PixelRect[] | null {
       for (let y = r.minY; y <= r.maxY; y++) if (closed[y * gw + x]) filled++;
       return filled / (r.maxY - r.minY + 1);
     };
-    for (let grown = 0; grown < 2 * radius && r.minY > 0 && rowFill(r.minY - 1) >= EDGE_ROW_MIN_FILL; grown++) r.minY--;
-    for (let grown = 0; grown < 2 * radius && r.maxY < gh - 1 && rowFill(r.maxY + 1) >= EDGE_ROW_MIN_FILL; grown++) r.maxY++;
-    for (let grown = 0; grown < 2 * radius && r.minX > 0 && columnFill(r.minX - 1) >= EDGE_ROW_MIN_FILL; grown++) r.minX--;
-    for (let grown = 0; grown < 2 * radius && r.maxX < gw - 1 && columnFill(r.maxX + 1) >= EDGE_ROW_MIN_FILL; grown++) r.maxX++;
+    // A row that runs on past the picture's sides, along most of the rest of the raster, is a line of the frame the picture stands on (the band
+    // along the foot of the page), not the picture's edge: the rectangle does not grow over it.
+    const rowRunsOn = (y: number): boolean => {
+      let filled = 0;
+      for (let x = 0; x < gw; x++) if ((x < r.minX || x > r.maxX) && closed[y * gw + x]) filled++;
+      return filled >= FRAME_LINE_MIN_OUTSIDE_FILL * (gw - (r.maxX - r.minX + 1));
+    };
+    const columnRunsOn = (x: number): boolean => {
+      let filled = 0;
+      for (let y = 0; y < gh; y++) if ((y < r.minY || y > r.maxY) && closed[y * gw + x]) filled++;
+      return filled >= FRAME_LINE_MIN_OUTSIDE_FILL * (gh - (r.maxY - r.minY + 1));
+    };
+    // A picture touching such a line (a drawing standing on the band at the page's foot) was joined to it when the gaps were closed: the line is cut
+    // off (how solid the picture is, below, is still judged as it was found, the line with it).
+    const asFound = { ...r };
+    while (r.maxY > r.minY && rowRunsOn(r.maxY)) r.maxY--;
+    while (r.minY < r.maxY && rowRunsOn(r.minY)) r.minY++;
+    while (r.minX < r.maxX && columnRunsOn(r.minX)) r.minX++;
+    while (r.maxX > r.minX && columnRunsOn(r.maxX)) r.maxX--;
+    // What stands against the picture's foot and goes on below it (the top of a framed card of the page's text under a photo) was joined to it
+    // too: under the picture's last full row, a band of rows mostly bare whose ink runs on down past the rectangle is cut off with what it holds.
+    let lastFull = r.maxY;
+    while (lastFull > r.minY && rowFill(lastFull) < EDGE_ROW_MIN_FILL) lastFull--;
+    if (lastFull < r.maxY && rowFill(lastFull) >= FULL_ROW_MIN_FILL) {
+      let below = 0;
+      for (let y = r.maxY + 1; y < gh; y++) {
+        if (rowRunsOn(y)) continue;
+        let inked = false;
+        for (let x = r.minX; x <= r.maxX && !inked; x++) if (closed[y * gw + x]) inked = true;
+        if (!inked) break;
+        below++;
+      }
+      if (below >= RUNS_ON_BELOW_MIN_SHARE * gh) r.maxY = lastFull;
+    }
+    const growsTo = (fill: number, runsOn: boolean): boolean => fill >= EDGE_ROW_MIN_FILL && !runsOn;
+    for (let grown = 0; grown < 2 * radius && r.minY > 0 && growsTo(rowFill(r.minY - 1), rowRunsOn(r.minY - 1)); grown++) r.minY--;
+    for (let grown = 0; grown < 2 * radius && r.maxY < gh - 1 && growsTo(rowFill(r.maxY + 1), rowRunsOn(r.maxY + 1)); grown++) r.maxY++;
+    for (let grown = 0; grown < 2 * radius && r.minX > 0 && growsTo(columnFill(r.minX - 1), columnRunsOn(r.minX - 1)); grown++) r.minX--;
+    for (let grown = 0; grown < 2 * radius && r.maxX < gw - 1 && growsTo(columnFill(r.maxX + 1), columnRunsOn(r.maxX + 1)); grown++) r.maxX++;
 
     const areaShare = ((r.maxX - r.minX + 1) * (r.maxY - r.minY + 1)) / (gw * gh);
     if (areaShare < PICTURE_MIN_AREA_SHARE || fillOf(r) < PICTURE_MIN_FILL) continue;
     // A region that is no solid picture, or that runs into the raster's edge: the page is not a few pictures on paper.
     const margin = Math.max(1, Math.round(Math.min(gw, gh) * PICTURE_MIN_EDGE_MARGIN_SHARE));
-    if (rawFillOf(r) < PICTURE_MIN_RAW_FILL || r.minX < margin || r.minY < margin || r.maxX >= gw - margin || r.maxY >= gh - margin) return null;
+    if (rawFillOf(asFound) < PICTURE_MIN_RAW_FILL || r.minX < margin || r.minY < margin || r.maxX >= gw - margin || r.maxY >= gh - margin) return null;
     covered += areaShare;
-    kept.push(r);
+    // What was cut off its region (a line of the frame, the top of a card under it) is explained by it all the same.
+    kept.push({ minX: Math.min(r.minX, region.minX), minY: Math.min(r.minY, region.minY), maxX: Math.max(r.maxX, region.maxX), maxY: Math.max(r.maxY, region.maxY) });
     const x = Math.max(0, Math.floor(r.minX * scale));
     const y = Math.max(0, Math.floor(r.minY * scale));
     pictures.push({ x, y, width: Math.min(width, Math.ceil((r.maxX + 1) * scale)) - x, height: Math.min(height, Math.ceil((r.maxY + 1) * scale)) - y });
@@ -345,6 +424,8 @@ const DRAWING_MAX_ASPECT = 5;
 /** A piece at most this share of the raster and this many times as long as wide is a title or a box for notes, not a drawing (measured: 0.03-0.06, 3.4-5). */
 const STRIP_MAX_AREA_SHARE = 0.1;
 const STRIP_MIN_ASPECT = 3;
+/** A long, thin piece across this share of the inside at least is a rule, not a part of a drawing. */
+const RULE_MIN_SPAN = 0.8;
 /** A drawing is kept clear of its own edge by this many cells. */
 const DRAWING_PAD_CELLS = 1;
 
@@ -422,7 +503,16 @@ export function findDrawingsOnGround(image: DecodedImage): PixelRect[] | null {
   const ink = new Uint8Array(gw * gh);
   for (let y = inside.minY; y <= inside.maxY; y++) for (let x = inside.minX; x <= inside.maxX; x++) ink[y * gw + x] = raw[y * gw + x]!;
   const insideCells = (inside.maxX - inside.minX + 1) * (inside.maxY - inside.minY + 1);
-  const parts = regionsOf(ink, gw, gh).filter((r) => r.cells > SPECK_MAX_SHARE * insideCells);
+  // A rule across nearly all of the inside (a line of the frame within it, a scale bar along its foot) is no part of a drawing: through it, the
+  // drawings along it would all be joined into one.
+  const insideW = inside.maxX - inside.minX + 1;
+  const insideH = inside.maxY - inside.minY + 1;
+  const isRule = (r: CellRect): boolean => {
+    const w = r.maxX - r.minX + 1;
+    const h = r.maxY - r.minY + 1;
+    return (w >= RULE_MIN_SPAN * insideW && w >= STRIP_MIN_ASPECT * h) || (h >= RULE_MIN_SPAN * insideH && h >= STRIP_MIN_ASPECT * w);
+  };
+  const parts = regionsOf(ink, gw, gh).filter((r) => r.cells > SPECK_MAX_SHARE * insideCells && !isRule(r));
   const join = Math.max(1, Math.round(short * DRAWING_JOIN_SHARE));
   const drawings: CellRect[] = parts.map(({ minX, minY, maxX, maxY }) => ({ minX, minY, maxX, maxY }));
   let merged = true;
